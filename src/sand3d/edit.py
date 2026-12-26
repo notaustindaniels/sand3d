@@ -1500,8 +1500,9 @@ class _Rails:
                 self.asks.setdefault(v, []).append((v, end, u, off))
             along = way.cross(n)        # as the edge ran: the equal cut may have left the rail askew
             on = [(v.co - a).dot(along) for v in f.verts]
-            leans = max((a - ends[0].co).dot(way), 0.0)     # as the equal cut does already: so much it may
-            self.edges.append((ends[0], a, way, along, min(on), max(on), max(leans + near, goal / 100)))
+            for v in ends:      # it may lean there as much as the equal cut does already
+                most = max((a - v.co).dot(way) + near, goal / 100)
+                self.edges.append((v, a, way, along, min(on), max(on), most))
             self.spans.append((*ends, along if loop.vert is ends[0] else -along, True))
         widths = [min(off, goal) for asks in self.asks.values() for _, _, _, off in asks] or [goal]
         self.base = min(widths)

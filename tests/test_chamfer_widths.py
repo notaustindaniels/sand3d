@@ -379,6 +379,13 @@ class ChamferWidths(unittest.TestCase):
                 s3d.empty_scene()
                 self.chamfer(s3d.revolve("part", profile, angle), d, edges, d2=d2)
 
+    def test_the_start_and_the_bottom_past_half_a_turn(self):
+        """On the top, the cut of the start ends at the axis a little behind its own edge, in the equal chamfer already.
+        It went back from 0.13 to 0.34 mm there, and leaned out of the part."""
+        ob = s3d.chamfer(s3d.revolve("part", [(0, 0), (30, 0), (30, 4), (0, 4)], 200), 0.5, "bottom start", d2=1)
+        self.assertTrue(closed_volume(ob)[0])
+        self.assertGreater(min(v.co.y for v in ob.data.vertices if v.co.z > 3.99 and abs(v.co.x) < 5), -0.14)
+
     def test_the_start_of_a_dome(self):
         """The equal cut leaves a corner a little past the pole. It slid back along its edge, out of the top."""
         ob = s3d.revolve("part", s3d.poly([(0, 0), (15, 0), s3d.arc((0, 0), 15, 0, 90)]), 180)
