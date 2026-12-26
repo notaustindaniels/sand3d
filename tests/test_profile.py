@@ -122,8 +122,9 @@ class Profiles(unittest.TestCase):
         """What single precision leaves of a half turn grows with the profile; a tilt or a lift is the program's."""
         off = {"tilted about x": dict(rx=0.1), "tilted about y": dict(ry=-0.1), "stood up": dict(rx=90),
                "turned over, tilted about x": dict(rx=179.9), "turned over, tilted about y": dict(ry=180.1, rz=30),
-               "lifted": dict(z=0.01), "turned over, lifted": dict(rx=180, z=-0.01)}
-        # the bar, tilted about its length, is off its plane by less than a millionth of its length
+               "lifted": dict(z=0.01), "turned over, lifted": dict(rx=180, z=-0.01),
+               "lifted far from the origin": dict(x=530000, y=180000, z=0.1)}
+        # the last one, and the bar tilted about its length, are off by less than a millionth of their reach
         for name, p in {"small": self.bracket(0.1), "large": self.bracket(50), "bar": s3d.rect(3000, 1)}.items():
             for how, given in off.items():
                 placed = s3d.at(p, **given)

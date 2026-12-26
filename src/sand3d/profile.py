@@ -174,11 +174,12 @@ def _flat(p):
     m = p.matrix
     drawn = [q for loop in p.profile.loops for q in loop.pts]
     moved = [m @ Vector((x, y, 0)) for x, y in drawn]
-    # The matrix is in single precision, a half turn off by 8.7e-8: a plane level but for that leaves
-    # z = 0 by a share of how far the points reach. A real tilt gets no such allowance: a bar 3 m long
-    # and 1 mm wide, turned 0.1° about its length, is off by less than a millionth of its reach.
-    level = max(abs(m[2][0]), abs(m[2][1])) <= 1e-6
-    reach = max((abs(c) for q in (*drawn, *(v.xy for v in moved)) for c in q), default=0.0) if level else 0.0
+    # The matrix is in single precision, a half turn off by 8.7e-8: that dust tilts the plane, and z is off by
+    # a share of how far the points reach. Only such dust gets the allowance, for a real tilt or lift can be
+    # under a millionth of the reach too: a bar 3 m long and 1 mm wide, turned 0.1° about its length; a plan
+    # never turned over, set 500 km from the origin in metres and lifted by 0.1.
+    dust = 0 < max(abs(m[2][0]), abs(m[2][1])) <= 1e-6
+    reach = max((abs(c) for q in (*drawn, *(v.xy for v in moved)) for c in q), default=0.0) if dust else 0.0
     off = 1e-6 * max(_core.mm(1.0), reach)
     if any(abs(q.z) > off for q in moved) or abs(abs(m.to_3x3().determinant()) - 1) > 1e-5:
         raise ValueError("a profile combined with + or - can only be moved within its plane")
