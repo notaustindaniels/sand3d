@@ -9,6 +9,7 @@ curve. `p + q` is the union of two profiles, `p - q` the first minus the second.
 import collections
 import heapq
 import math
+from bisect import bisect_left, bisect_right
 
 import bpy
 from mathutils import Vector, geometry
@@ -222,37 +223,138 @@ def _winding(x, y, pts):
     return w
 
 
+def _welded(p, q, near):
+    """The loops of two profiles, `p` and `q`, with the points and sides they share made the same.
+
+    A corner drawn on the other's corner, or on its side, comes a rounding off it once either
+    is placed, and the triangulation joins equal points only: profiles that share a side would
+    keep a hair's breadth between them. So of two points within `near`, one of each, the first's
+    stands for both, and a loop runs through the other's points within `near` of its sides. What
+    one profile drew apart stays apart.
+    """
+    def rank(v):                   # slanted: neither a row nor a column of points ties
+        return v[0] + 0.618 * v[1]
+
+    def around(points, a, b):
+        """Those of `points`, sorted by rank, in a strip that holds all within `near` of the side a-b."""
+        low, high = sorted((rank(a), rank(b)))
+        return points[bisect_left(points, low - 2 * near, key=rank):bisect_right(points, high + 2 * near, key=rank)]
+
+    def through(loop, points):
+        """`loop`, run through those of `points` that lie on its sides."""
+        pts, sharp = [], []
+        for a, b, flag in zip(loop.pts, loop.pts[1:] + loop.pts[:1], loop.sharp):
+            ux, uy, length = b[0] - a[0], b[1] - a[1], math.dist(a, b)
+            on = []
+            for v in around(points, a, b):
+                x, y = v[0] - a[0], v[1] - a[1]
+                if 0 < x * ux + y * uy < length * length and abs(x * uy - y * ux) <= near * length:
+                    on.append((x * ux + y * uy, v))
+            pts += [a, *(v for _, v in sorted(on))]
+            sharp += [flag] + [False] * len(on)
+        return Loop(pts, sharp)
+
+    ps, qs = (dict.fromkeys(v for loop in loops for v in loop.pts) for loops in (p, q))
+    ps, qs = sorted((v for v in ps if v not in qs), key=rank), sorted((v for v in qs if v not in ps), key=rank)
+    twin = {}                      # a point of one -> the other's that is the same, the nearest first
+    for distance, a, b in sorted((math.dist(a, b), a, b) for b in qs for a in around(ps, b, b)):
+        if distance <= near and a not in twin and b not in twin:
+            twin[a], twin[b] = b, a
+    q = [Loop([twin.get(v, v) for v in loop.pts], loop.sharp) for loop in q]
+    ps, qs = ([v for v in points if v not in twin] for points in (ps, qs))
+    return [through(loop, qs) for loop in p], [through(loop, ps) for loop in q]
+
+
+def _traced(out, edges):
+    """The drawn sides `edges` in the triangulation `out`, where each is a path of edges.
+
+    Returns the vertex of each drawn point, {(a, b): the sides that run from the vertex a to b},
+    and whether no side is missing.
+    """
+    at = {i: v for v, ids in enumerate(out[3]) for i in ids}
+    beside, along, whole = collections.defaultdict(list), collections.defaultdict(list), True
+    for (a, b), sides in zip(out[1], out[4]):
+        for i in sides:
+            beside[i, a].append(b)
+            beside[i, b].append(a)
+    for i, (start, end) in enumerate(edges):
+        v, passed = at[start], {at[start]}
+        while v != at[end]:
+            ahead = next((w for w in beside[i, v] if w not in passed), None)
+            if ahead is None:
+                whole = False
+                break
+            along[v, ahead].append(i)
+            passed.add(ahead)
+            v = ahead
+    return at, along, whole
+
+
+def _carried(faces, along, owner, sets):
+    """The winding numbers of each triangle, one per loop set, carried from the outside in.
+
+    Across an edge they change by the drawn sides `along` it. Nothing is measured, so a triangle
+    as thin as a rounding gets the right ones.
+    """
+    left = {side: f for f in faces for side in zip(f, f[1:] + f[:1])}      # an edge a-b -> the triangle on its left
+    windings, todo = {}, [(side, [0] * sets) for side in left if side[::-1] not in left]
+    while todo:
+        (a, b), right = todo.pop()
+        f = left.get((a, b))
+        if f is None or f in windings:
+            continue
+        w = windings[f] = list(right)
+        for i in along[a, b]:
+            w[owner[i]] += 1
+        for i in along[b, a]:
+            w[owner[i]] -= 1
+        todo += [((d, c), w) for c, d in zip(f, f[1:] + f[:1])]
+    return windings
+
+
 def _region(loopsets, keep, extra=()):
     """The region where `keep(*windings)` holds, one winding number per loop set.
 
     Blender's constrained Delaunay triangulation splits the plane along every
-    loop, crossings included; each triangle is kept or not by the winding numbers
-    of its centroid, and the kept triangles' boundary is the region's outline.
+    loop, crossings included; each triangle is kept or not by its winding numbers,
+    and the kept triangles' boundary is the region's outline. The outline has the
+    corners of the loop it follows, and one where it leaves a loop for another,
+    unless it runs straight on.
     Returns (points, sharp, loops as index lists, triangles).
     """
-    verts, sharp, edges, owner = [], [], [], []
+    # Placing a profile rounds its points to single precision. What two of them drew as one comes apart by up to
+    # 2**-22 of the coordinates both reach, and by a millionth of the drawing's size where it was turned.
+    drawn = [[p for loop in loops for p in loop.pts] for loops in loopsets]
+    reach = min((max(abs(c) for p in pts for c in p) for pts in drawn if pts), default=0)
+    size = max((max(c) - min(c) for c in zip(*sum(drawn, []))), default=0)
+    near = EPS * max(_core.mm(1), min(reach, size)) + 2**-22 * reach
+    if len(loopsets) == 2:
+        loopsets = _welded(*loopsets, near)
+    verts, sharp, edges, owner, spans = [], [], [], [], []
     for s, loops in enumerate(loopsets):
         for loop in loops:
-            base = len(verts)
+            base, n = len(verts), len(loop.pts)
             verts += loop.pts
             sharp += loop.sharp
-            n = len(loop.pts)
-            edges += [(base + i, base + (i + 1) % n) for i in range(n)]
-    verts += list(extra)
-    sharp += [False] * len(extra)
-    out = _core.triangulate(verts, edges, 0, EPS)
-    ov, ofaces, vorig = out[0], out[2], out[3]
-    sets = [[loop.pts for loop in loops] for loops in loopsets]
-    tris = []
-    for f in ofaces:
-        a, b, c = f
-        pa, pb, pc = ov[a], ov[b], ov[c]
-        cross = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])
-        if abs(cross) < _core.mm2(1e-12):
-            continue
-        x, y = (pa[0] + pb[0] + pc[0]) / 3, (pa[1] + pb[1] + pc[1]) / 3
-        if keep(*[sum(_winding(x, y, pts) for pts in s) for s in sets]):
-            tris.append((a, b, c) if cross > 0 else (a, c, b))
+            edges += [(base + i, base + (i + 1) % n) for i in range(n)]    # the drawn side i starts at the point i
+            owner += [s] * n
+            spans.append(range(base, base + n))
+    for eps in (EPS, _core.in_mm(near)):       # now and then it gives up a side, which it has at another tolerance
+        out = _core.triangulate(verts + list(extra), edges, 0, eps)
+        if not out[2]:
+            return [], [], [], []
+        at, along, whole = _traced(out, edges)
+        if whole:
+            break
+    ov, faces, vorig = [tuple(p) for p in out[0]], [tuple(f) for f in out[2]], out[3]
+    if whole:
+        windings = _carried(faces, along, owner, len(loopsets))
+    else:                                      # measured at the middle of each triangle, a side is not missed
+        windings, rings = {}, [(owner[span[0]], [ov[at[i]] for i in span]) for span in spans if span]
+        for f in faces:
+            x, y = (sum(ov[v][k] for v in f) / 3 for k in (0, 1))
+            windings[f] = [sum(_winding(x, y, ring) for o, ring in rings if o == s) for s in range(len(loopsets))]
+    tris = [f for f in faces if keep(*windings[f])]
     edge_set = {(t[i], t[(i + 1) % 3]) for t in tris for i in range(3)}
     outgoing = {}
     for a, b in sorted(edge_set):
@@ -274,14 +376,30 @@ def _region(loopsets, keep, extra=()):
         loops.append(loop[first:] + loop[:first])
     used = sorted({v for loop in loops for v in loop} | {v for t in tris for v in t})
     index = {v: i for i, v in enumerate(used)}
-    pts = [(ov[v][0], ov[v][1]) for v in used]
-    flags = [any(sharp[o] for o in vorig[v]) if vorig[v] else True for v in used]
-    for loop in loops:  # a point the outline runs straight through is no corner, whatever made it
-        for i, v in enumerate(loop):
-            a, b, c = ov[loop[i - 1]], ov[v], ov[loop[(i + 1) % len(loop)]]
-            u, w = b - a, c - b
-            if u.length and w.length and u.normalized().dot(w.normalized()) > 1 - 1e-9:
-                flags[index[v]] = False
+    pts = [ov[v] for v in used]
+    corner = {}                    # two drawn sides, one after the other -> whether their loop has a corner there
+    for span in spans:
+        last, flag = None, False
+        for i in [*span, *span]:               # twice round: the first side has one before it too
+            flag = flag or sharp[i]
+            if at[i] != at[edges[i][1]]:       # a side whose ends fell together has no direction
+                corner[last, i] = flag
+                last, flag = i, False
+    turns, straight = set(), set()
+    for loop in loops:
+        for a, b, c in zip(loop[-1:] + loop[:-1], loop, loop[1:] + loop[:1]):
+            # What the loops it follows have there, None where it leaves one for another.
+            said = {i != j and corner.get((i, j), corner.get((j, i)))
+                    for i in along[a, b] + along[b, a] for j in along[b, c] + along[c, b]}
+            if True in said or False not in said:
+                turns.add(b)
+            ux, uy, wx, wy = ov[b][0] - ov[a][0], ov[b][1] - ov[a][1], ov[c][0] - ov[b][0], ov[c][1] - ov[b][1]
+            dot, lengths = ux * wx + uy * wy, math.hypot(ux, uy) * math.hypot(wx, wy)
+            if dot > (1 - 1e-9) * lengths or (          # where two loops meet, straight but for the rounding
+                    True not in said and dot > 0.9999 * lengths
+                    and abs(ux * wy - uy * wx) <= near * math.hypot(ux + wx, uy + wy)):
+                straight.add(b)
+    flags = [v in turns and v not in straight for v in used]
     return (pts, flags, [[index[v] for v in loop] for loop in loops],
             [tuple(index[v] for v in t) for t in tris])
 

@@ -1,9 +1,14 @@
 """Profiles: areas, loops and corners, against what geometry says they must be."""
+import functools
 import math
+import operator
+import random
 import unittest
+from unittest import mock
 
 import sand3d as s3d
 from mathutils import Vector
+from sand3d import _core
 from sand3d.edit import strict
 from sand3d.profile import _centripetal
 
@@ -215,6 +220,140 @@ class Profiles(unittest.TestCase):
         self.assertEqual(path.points[-1], (20.0, 0.0, 6.0))
         letters = s3d.text("A8", 10)
         self.assertEqual(len(letters.loops), 5, "A: outline and counter; 8: outline and two counters")
+
+
+def sizes(count):
+    """Two widths and a height: whole millimetres, which single precision holds, then tenths, which it rounds."""
+    rng = random.Random(1)
+    return [(36, 40, 40), (20, 50, 8), (36.8, 40, 39.7),
+            *(tuple(round(rng.uniform(5, 60), 1) for _ in range(3)) for _ in range(count))]
+
+
+class SharedSides(unittest.TestCase):
+    """Profiles that touch along a side become one, whatever their size."""
+
+    def assertOne(self, p, corners, area, said=None, rel=1e-5):
+        """`p` is one outline, of that many corners and that area."""
+        self.assertEqual([sum(loop.sharp) for loop in p.loops], [corners], said)
+        self.assertAlmostEqual(p.area(), area, delta=area * rel, msg=said)
+
+    def test_a_union_is_one_outline_with_the_corners_of_the_drawing(self):
+        for w, v, h in sizes(30):
+            for x, y, turn in ((0, 0, 0), (71.3, -33.9, 0), (-12.7, 45.1, 33)):
+                def put(p):
+                    return s3d.transform(p, x=x, y=y, rz=turn)
+                box, beside = put(s3d.rect(w, h)), (w + v) / 2
+                said = (w, v, h, x, y, turn)
+                self.assertOne(box + put(s3d.at(s3d.rect(v, h), x=beside)), 4, (w + v) * h, said)
+                low = put(s3d.at(s3d.rect(v, h / 2), x=beside, y=-h / 4))        # against the lower half of the side
+                self.assertOne(box + low, 6, (w + v / 2) * h, said)
+                self.assertOne(low + box, 6, (w + v / 2) * h, said)
+                self.assertOne(box + put(s3d.at(s3d.rect(v, h / 2), x=beside)), 8, (w + v / 2) * h, said)
+
+    def test_a_union_along_a_slope(self):
+        for w, _, h in sizes(30):
+            slope = math.hypot(w, h)
+            foot, head, up = (w / 5, h / 5), (w * 0.7, h * 0.7), (-h / slope, w / slope)
+            strip = s3d.poly([foot, head, (head[0] + up[0], head[1] + up[1]), (foot[0] + up[0], foot[1] + up[1])])
+            self.assertOne(s3d.poly([(0, 0), (w, 0), (w, h)]) + strip, 7, w * h / 2 + slope / 2, (w, h))
+
+    def test_mirror_marks_no_corner_on_its_axis(self):
+        for w in (*range(1, 201), *(k / 10 for k in range(3, 600, 7))):
+            half = s3d.poly([(0, 0), (w, 0), (w, 20), (0, 20)])
+            self.assertOne(s3d.mirror(half), 4, 40 * w, w)
+            self.assertOne(s3d.mirror(half, "y"), 4, 40 * w, w)
+        gem = s3d.poly([(0, 0), (20, 0), (20, 5), (5, 20), (0, 20)])
+        self.assertOne(s3d.mirror(s3d.at(gem, rz=-90), "y"), 6, 2 * gem.area(), "a quarter turn is off by dust")
+
+    def test_a_cut_flush_with_a_side_leaves_no_wall(self):
+        for w, v, h in sizes(30):
+            box, cut = s3d.rect(w, h), w / 3
+            self.assertOne(box - s3d.at(s3d.rect(cut, h / 4), x=(w - cut) / 2), 8, w * h * 11 / 12, (w, h))
+            self.assertOne(box - s3d.at(s3d.rect(cut, h), x=(w - cut) / 2), 4, w * h * 2 / 3, (w, h))
+            shared = box - (box - s3d.at(s3d.rect(v, h / 2), x=w / 2 - cut + v / 2, y=h / 4))
+            self.assertOne(shared, 4, min(v, cut) * h / 2, (w, v, h))
+
+    def test_a_disc_turned_in_its_own_hole_fills_it(self):
+        for d in (20, 19.3):
+            disc, plate = s3d.circle(d), s3d.circle(2 * d)
+            turned = s3d.at(disc, x=7.7, y=-3.1, rz=5 * 360 / len(disc.loops[0].pts))      # by five of its sides
+            ring = s3d.at(plate, x=7.7, y=-3.1) - s3d.at(disc, x=7.7, y=-3.1)
+            self.assertOne(ring + turned, 0, plate.area(), d)
+
+    def test_a_real_gap_step_or_turn_stays(self):
+        rise = math.tan(math.radians(1))
+        for w, h in ((36, 40), (36.8, 39.7), (1230.4, 987.6)):
+            box = s3d.rect(w, h)
+            self.assertEqual(len((box + s3d.at(s3d.rect(w, h), x=w + 0.01)).loops), 2, "a gap of 0.01")
+            self.assertEqual(len((box - s3d.at(s3d.rect(w / 2, h / 2), x=w / 4 - 0.01)).loops), 2, "a wall of 0.01")
+            self.assertOne(box + s3d.at(s3d.rect(w, h), x=w, y=0.01), 8, 2 * w * h, "a step of 0.01")
+            wedge = s3d.poly([(w / 2, -h / 2), (w * 1.5, -h / 2), (w * 1.5, h / 2 + w * rise), (w / 2, h / 2)])
+            self.assertOne(box + wedge, 5, 2 * w * h + w * w * rise / 2, "a turn of 1 degree where they meet")
+            self.assertOne(wedge + s3d.at(s3d.rect(w, h), x=2 * w), 6, 2 * w * h + w * w * rise / 2, "and a step")
+            bent = s3d.poly([(-w, 0), (w, 0), (w, h), (0, h + w * rise), (-w, h)])
+            self.assertOne(bent - s3d.at(s3d.rect(w, h), x=w / 2, y=-h / 4), 7, bent.area() - w * h / 4, "of its own")
+
+    def test_a_cut_through_a_curve_leaves_its_corners(self):
+        for d, cut in ((40, 30), (36.8, 30.6)):
+            disc = s3d.circle(d)
+            half = disc - s3d.at(s3d.rect(60, cut), y=-cut / 2)
+            self.assertOne(half, 2, disc.area() / 2)
+            quarter = half - s3d.at(s3d.rect(cut, 60), x=-cut / 2)
+            self.assertOne(quarter, 3, disc.area() / 4, rel=1e-3)             # its facets do not halve alike
+            tall = s3d.rect(d, d) + s3d.at(s3d.rect(d / 2, d), x=-d / 4, y=d)              # its left side is of two
+            self.assertOne(tall - s3d.at(s3d.rect(2 * d, 2 * d), y=1.5 * d), 4, d * d, "cut where the two meet")
+
+    def test_many_pieces_make_one(self):
+        def add(pieces):
+            return functools.reduce(operator.add, pieces)
+        for n, r in ((12, 36.7), (30, 412.3)):
+            step = 2 * math.pi / n
+            sector = s3d.poly([(0, 0), (r, 0), (r * math.cos(step), r * math.sin(step))])
+            for x, y in ((0, 0), (71.3, -33.9)):
+                ring = add(s3d.at(sector, x=x, y=y, rz=360 * i / n) for i in range(n))
+                self.assertOne(ring, n, s3d.polygon(n, 2 * r).area(), (n, x))
+        brick, w, h = s3d.rect(21.7, 6.3), 21.7, 6.3
+        self.assertOne(add(s3d.at(brick, x=i * w) for i in range(20)), 4, 20 * w * h)
+        bond = [s3d.at(brick, x=(i + j % 2 / 2) * w, y=j * h) for j in range(6) for i in range(5)]
+        self.assertOne(add(bond), 24, 30 * w * h, "a step at both ends of the five joints, and four corners")
+
+    def test_in_metres_too(self):
+        def back():
+            s3d.empty_scene()
+            s3d.units("mm")
+        s3d.empty_scene()
+        s3d.units("m")
+        self.addCleanup(back)
+        self.test_a_union_is_one_outline_with_the_corners_of_the_drawing()
+        self.test_many_pieces_make_one()
+
+    def test_what_one_profile_drew_apart_stays_apart(self):
+        """Far from the origin, where a shared side comes apart by as much as some details measure."""
+        e, n = 530123.4, 180456.7
+        plinth = s3d.poly([(e, n), (e + 12, n), (e + 12, n + 0.1), (e + 12.1, n + 0.1),
+                           (e + 12.1, n + 10), (e, n + 10)])
+        mast = s3d.at(s3d.circle(1), x=e + 5, y=n + 5)
+        self.assertEqual([(len(loop.pts), sum(loop.sharp)) for loop in (plinth - mast).loops],
+                         [(6, 6), (len(s3d.circle(1).loops[0].pts), 0)])
+        room = s3d.at(s3d.rect(12, 10), x=e, y=n)
+        self.assertOne(room + s3d.at(s3d.rect(8, 10), x=e + 10, y=n), 4, 200)
+        self.assertEqual(len((room + s3d.at(s3d.rect(8, 10), x=e + 10.3, y=n)).loops), 2, "a gap of 0.3")
+
+    def test_a_side_the_triangulation_gives_up(self):
+        """Blender's drops one now and then, where points lie about its tolerance apart."""
+        whole, tried = _core.triangulate, []
+        for times in (1, 2):                   # at the first tolerance, and at both
+            def drops(points, edges, kind, eps):
+                out = list(whole(points, edges, kind, eps))
+                tried.append(eps)
+                if len(tried) <= times:
+                    out[4] = [[side for side in sides if side != 1] for sides in out[4]]
+                return out
+            for box in (s3d.rect(36.8, 39.7), s3d.poly([(-18.4, -30), (18.4, -20), (18.4, 20), (-18.4, 30)])):
+                tried.clear()
+                with mock.patch.object(_core, "triangulate", drops):
+                    self.assertOne(box - s3d.at(s3d.rect(10, 10), x=13.4), 8, box.area() - 100, times)
+                self.assertEqual(len(tried), 2)
 
 
 if __name__ == "__main__":
