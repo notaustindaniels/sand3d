@@ -146,8 +146,11 @@ def _solve(base_mesh, tool_meshes, operation, self_intersect, solver="EXACT"):
     bm.from_mesh(result)
     bpy.data.meshes.remove(result)
     _sort_mesh(bm)                       # the modifier's edges come in an order set by the thread count
+    walls = _drop_walls(bm)
     bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=_core.mm(WELD))
     bmesh.ops.dissolve_degenerate(bm, dist=_core.mm(WELD), edges=bm.edges)
+    if walls:                            # the narrow sides of a film are now edges without a face
+        bmesh.ops.delete(bm, geom=[e for e in bm.edges if not e.link_faces], context="EDGES")
     _drop_duplicates(bm)
     _drop_tessellation_duplicates(bm)
     return bm
@@ -164,6 +167,31 @@ def _all_closed(parts):
         finally:
             bm.free()
     return True
+
+
+def _drop_walls(bm):
+    """Drop, two by two, the faces the weld would lay back to back on the same points: the two
+    sides of a gap, or of a film, thinner than `WELD`. The weld would keep one of them, a wall
+    across the solid whose edges have three faces. Returns whether there were any."""
+    to = bmesh.ops.find_doubles(bm, verts=bm.verts, dist=_core.mm(WELD))["targetmap"]
+    bm.verts.index_update()
+    bm.faces.index_update()
+    touched = {f for pair in to.items() for v in pair for f in v.link_faces}
+    seen, walls = {}, []
+    for f in sorted(touched, key=lambda f: f.index):
+        ring = [to.get(v, v).index for v in f.verts]
+        ring = [i for k, i in enumerate(ring) if i != ring[k - 1]]
+        if len(ring) < 3:
+            continue
+        k = ring.index(min(ring))
+        ring = (*ring[k:], *ring[:k])               # the face once welded, from its first point
+        back = (ring[0], *ring[:0:-1])              # the same seen from behind
+        if seen.get(back):
+            walls += [f, seen[back].pop()]
+        else:
+            seen.setdefault(ring, []).append(f)
+    bmesh.ops.delete(bm, geom=walls, context="FACES")
+    return bool(walls)
 
 
 def _drop_duplicates(bm):
@@ -203,7 +231,7 @@ def _operands(ob, tools, strip):
                     attr.data.foreach_set('value', [float('nan')]*len(mesh.vertices))
     missing(base_mesh)
     base_mesh.attributes.new(OPERAND, "INT", "FACE")
-    tool_meshes = []
+    tool_meshes, farthest = [], 0.0
     for k, tool in enumerate(tools, 1):
         rel = to_local @ _core.world(tool)
         me = _tool_mesh(tool, rel, strip)
@@ -213,6 +241,9 @@ def _operands(ob, tools, strip):
         reach = max(abs(c) for m in (_core.world(ob), _core.world(tool)) for c in m.translation)
         _settle(base_mesh, me, reach)
         tool_meshes.append(me)
+        farthest = max(farthest, reach)
+    if len(tool_meshes) > 1:
+        _settle_tools(base_mesh, tool_meshes, farthest)
     return base_mesh, tool_meshes
 
 
@@ -249,6 +280,60 @@ def _settle(base_mesh, me, reach):
     if moved:
         me.vertices.foreach_set("co", co)
         me.update()
+
+
+def _facing(me, co, near):
+    """Which way the faces at each point of `me` look: along x, y and z, 1 for a face square to
+    the axis (within `near`) that looks up it, -1 for one that looks down it, else 0."""
+    ring, count = _mesh_array(me.loops, "vertex_index"), _mesh_array(me.polygons, "loop_total")
+    start = np.cumsum(count) - count
+    square = np.maximum.reduceat(co[ring], start) - np.minimum.reduceat(co[ring], start) <= near
+    square &= square.sum(axis=1, keepdims=True) == 1            # thin along two axes: a sliver
+    look = np.repeat(np.sign(_mesh_array(me.polygons, "normal", 3, np.float32)) * square, count, axis=0)
+    facing = np.zeros(co.shape)
+    loop, axis = np.nonzero(look)
+    facing[ring[loop], axis] = look[loop, axis]
+    return facing
+
+
+def _settle_tools(base_mesh, tool_meshes, reach):
+    """Put on one plane the faces of two tools that look at each other across a gap of float
+    noise, both square to an axis: the target's coordinate if one of them has it, else the
+    first tool's.
+
+    `_settle` does it for a tool and the target. A block on a plate, both joined to a base in
+    one call, stands at the sum of two heights, a step or two off the plate's top: the solver
+    sees two solids apart. Left alone: tools that touch no other, faces that look the same way,
+    and tools that overlap by that step, which fuse as they are."""
+    points = [_mesh_array(me.vertices, "co", 3, np.float32) for me in tool_meshes]
+    near = max(_core.mm(WELD), _noise(max(reach, *(float(np.abs(co).max(initial=0)) for co in points))))
+    lo = np.array([co.min(axis=0, initial=np.inf) for co in points]) - near
+    hi = np.array([co.max(axis=0, initial=-np.inf) for co in points])
+    group = np.arange(len(points))                  # one number for tools that touch, or are linked by others
+    for k in range(1, len(points)):
+        group[np.isin(group, group[:k][((lo[:k] <= hi[k]) & (lo[k] <= hi[:k])).all(axis=1)])] = k
+    target = _mesh_array(base_mesh.vertices, "co", 3, np.float32)
+    for tools in (np.flatnonzero(group == number) for number in np.unique(group)):
+        if len(tools) == 1:
+            continue
+        co = np.concatenate([points[k] for k in tools])
+        owner = np.repeat(tools, [len(points[k]) for k in tools])
+        facing = np.concatenate([_facing(tool_meshes[k], points[k], near) for k in tools])
+        for axis in range(3):
+            rows = np.flatnonzero(facing[:, axis])
+            rows = rows[np.argsort(co[rows, axis], kind="stable")]
+            for plane in np.split(rows, np.flatnonzero(np.diff(co[rows, axis]) > near) + 1):
+                values, up = co[plane, axis], facing[plane, axis] > 0
+                if (up.all() or not up.any() or values[up].min() >= values[~up].max()   # no gap
+                        or len(set(owner[plane])) == 1):                                # or within one tool
+                    continue
+                held = np.isin(values, target[:, axis])
+                _, _, value = min(zip(~held, plane, values))
+                co[plane[~held & (np.abs(values - value) <= near)], axis] = value
+        for k in tools:
+            if (co[owner == k] != points[k]).any():
+                tool_meshes[k].vertices.foreach_set("co", co[owner == k].ravel())
+                tool_meshes[k].update()
 
 
 def _extent(meshes):
