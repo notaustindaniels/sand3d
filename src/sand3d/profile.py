@@ -167,18 +167,29 @@ class Placed:
 
 
 def _flat(p):
-    """A profile; a placed one moved within its own plane (x, y, rz, mirror) becomes one."""
+    """A profile; a placed one that still lies in its own plane — moved within it (x, y, rz),
+    mirrored, or turned over by a half turn about x or y — becomes one."""
     if not isinstance(p, Placed):
         return p
     m = p.matrix
-    moved = [(m @ Vector((x, y, 0))) for loop in p.profile.loops for x, y in loop.pts]
-    if any(abs(q.z) > _core.mm(1e-6) for q in moved) or abs(abs(m.to_3x3().determinant()) - 1) > 1e-5:
+    drawn = [q for loop in p.profile.loops for q in loop.pts]
+    moved = [m @ Vector((x, y, 0)) for x, y in drawn]
+    # The matrix is in single precision, a half turn off by 8.7e-8: a plane level but for that leaves
+    # z = 0 by a share of how far the points reach. A real tilt gets no such allowance: a bar 3 m long
+    # and 1 mm wide, turned 0.1° about its length, is off by less than a millionth of its reach.
+    level = max(abs(m[2][0]), abs(m[2][1])) <= 1e-6
+    reach = max((abs(c) for q in (*drawn, *(v.xy for v in moved)) for c in q), default=0.0) if level else 0.0
+    off = 1e-6 * max(_core.mm(1.0), reach)
+    if any(abs(q.z) > off for q in moved) or abs(abs(m.to_3x3().determinant()) - 1) > 1e-5:
         raise ValueError("a profile combined with + or - can only be moved within its plane")
+    # Mirrored or turned over, its loops run the other way round: the determinant within the plane
+    # says so, the whole matrix's does not (a half turn's is +1).
+    over = m.to_2x2().determinant() < 0
     loops, k = [], 0
     for loop in p.profile.loops:
         pts = [moved[k + i].xy[:] for i in range(len(loop.pts))]
         k += len(loop.pts)
-        loops.append(Loop(pts, loop.sharp) if m.to_3x3().determinant() > 0 else Loop(pts, loop.sharp).reversed())
+        loops.append(Loop(pts, loop.sharp).reversed() if over else Loop(pts, loop.sharp))
     return Profile(loops)
 
 

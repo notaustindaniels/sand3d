@@ -17,6 +17,16 @@ class Profiles(unittest.TestCase):
     def assertArea(self, p, expected, rel=0.01):
         self.assertAlmostEqual(p.area(), expected, delta=abs(expected) * rel)
 
+    def assertSameOutlines(self, got, want, delta):
+        """The same loops, run the same way: point for point within `delta`, the same of them corners."""
+        self.assertEqual(len(got.loops), len(want.loops))
+        for a in got.loops:
+            b, first = min(((loop, i) for loop in want.loops for i in range(len(loop.pts))),
+                           key=lambda at: math.dist(at[0].pts[at[1]], a.pts[0]))
+            self.assertEqual(len(a.pts), len(b.pts))
+            self.assertLess(max(map(math.dist, a.pts, b.pts[first:] + b.pts[:first])), delta)
+            self.assertEqual(a.sharp, b.sharp[first:] + b.sharp[:first])
+
     def test_rect_and_its_corners(self):
         self.assertArea(s3d.rect(40, 20), 800, rel=1e-12)
         self.assertEqual(corners(s3d.rect(40, 20)), 4)
@@ -47,6 +57,82 @@ class Profiles(unittest.TestCase):
         turned = s3d.rect(10, 10) + s3d.at(s3d.rect(10, 10), rz=45)
         self.assertArea(turned, 200 - 8 * 25 * math.tan(math.pi / 8), rel=1e-9)  # minus the octagon they share
         self.assertRaises(ValueError, lambda: s3d.rect(10, 10) - s3d.at(s3d.circle(4), z=3))
+
+    @staticmethod
+    def bracket(k, sx=1, sy=1):
+        """An L, `k` times 30 x 40, with a rounded corner and a hole: turned any way, it looks different.
+        `sx` or `sy` = -1 draws it turned over, that coordinate negated."""
+        ell = [(-5, -8), (25, -8), (25, 7), (7, 7), (7, 32), (-5, 32)]
+        outline = s3d.poly([(sx * k * x, sy * k * y) for x, y in ell], fillet=[0, 0, 4 * k, 0, 0, 0])
+        return outline - s3d.at(s3d.circle(6 * k), x=sx * k * 15, y=sy * k * -1)
+
+    def test_a_profile_turned_over_combines_as_drawn_that_way(self):
+        """A half turn about x or y leaves a profile in its plane, seen from the back. A ring turned
+        over was lost without a word, and a profile past 11 mm from the axis was refused."""
+        ring, square = s3d.circle(4) - s3d.circle(2), s3d.at(s3d.rect(2, 2), x=5)
+        self.assertArea(s3d.at(ring, rx=180) + square, (ring + square).area(), rel=1e-6)
+        self.assertArea(s3d.at(s3d.rect(30, 40), rx=180) - s3d.circle(5), 1200 - s3d.circle(5).area(), rel=1e-6)
+        at, transform, flat, bracket = s3d.at, s3d.transform, s3d.profile._flat, self.bracket
+        down = s3d.Frame(normal=(0, 0, -1))
+        placings = {        # how a bracket `k` times the size is placed, and the same one drawn that way
+            "rx": (lambda p, k: at(p, rx=180),
+                   lambda k: bracket(k, sy=-1)),
+            "ry": (lambda p, k: at(p, ry=180),
+                   lambda k: bracket(k, sx=-1)),
+            "rx and ry": (lambda p, k: at(p, rx=180, ry=180),
+                          lambda k: bracket(k, sx=-1, sy=-1)),
+            "rx and rz": (lambda p, k: at(p, x=3 * k, y=-9 * k, rx=180, rz=30),
+                          lambda k: at(bracket(k, sy=-1), x=3 * k, y=-9 * k, rz=30)),
+            "ry and rz": (lambda p, k: at(p, x=3 * k, y=-9 * k, ry=-180, rz=30),
+                          lambda k: at(bracket(k, sx=-1), x=3 * k, y=-9 * k, rz=30)),
+            "rx and mirror x": (lambda p, k: transform(at(p, rx=180), mirror="x"),
+                                lambda k: bracket(k, sx=-1, sy=-1)),
+            "rx and mirror y": (lambda p, k: transform(at(p, rx=180), mirror="y"),
+                                lambda k: bracket(k)),
+            "ry, rz and mirror x": (lambda p, k: transform(at(p, ry=180, rz=30), mirror="x"),
+                                    lambda k: at(bracket(k), rz=-30)),
+            "mirror x": (lambda p, k: transform(p, mirror="x"),
+                         lambda k: bracket(k, sx=-1)),
+            "mirror z": (lambda p, k: transform(p, mirror="z"),
+                         lambda k: bracket(k)),
+            "a frame facing down": (lambda p, k: at(p, on=down),
+                                    lambda k: bracket(k, sy=-1)),
+            "far from the axis": (lambda p, k: transform(at(p, y=500 * k), rx=180),
+                                  lambda k: at(bracket(k, sy=-1), y=-500 * k)),
+            "drawn far from the axis": (lambda p, k: at(flat(at(p, y=500 * k)), y=500 * k, rx=180),
+                                        lambda k: bracket(k, sy=-1)),
+        }
+        for k in (0.1, 1, 50):                                       # 4 mm, 40 mm and 2 m long
+            for how, (place, drawn) in placings.items():
+                got, want = place(bracket(k), k), drawn(k)
+                (x0, y0), (x1, y1) = box = flat(want).bounds()
+                x, y = (x0 + x1) / 2, (y0 + y1) / 2
+                bar = at(s3d.rect(34 * k, 27 * k), x=x + 0.4 * k, y=y + 0.3 * k)      # across its sides and its hole
+                delta = 1e-6 * max(abs(c) for q in (*box, *got.profile.bounds()) for c in q)       # single precision
+                verbs = {"alone": flat, "mirror": s3d.mirror, "wrap": lambda p: s3d.wrap(p, (x, y1 + 9 * k)),
+                         "offset": lambda p: s3d.offset(p, k) + bar, "+": lambda p: p + bar, "-": lambda p: p - bar,
+                         "bar +": lambda p: bar + p, "bar -": lambda p: bar - p}
+                for verb, combine in verbs.items():
+                    with self.subTest(size=k, placed=how, verb=verb):
+                        self.assertSameOutlines(combine(got), combine(want), delta)
+                self.assertEqual([loop.area() > 0 for loop in flat(got).loops], [True, False],
+                                 "the outline anticlockwise, the hole clockwise")
+
+    def test_a_profile_off_its_plane_is_refused_whatever_its_size(self):
+        """What single precision leaves of a half turn grows with the profile; a tilt or a lift is the program's."""
+        off = {"tilted about x": dict(rx=0.1), "tilted about y": dict(ry=-0.1), "stood up": dict(rx=90),
+               "turned over, tilted about x": dict(rx=179.9), "turned over, tilted about y": dict(ry=180.1, rz=30),
+               "lifted": dict(z=0.01), "turned over, lifted": dict(rx=180, z=-0.01)}
+        # the bar, tilted about its length, is off its plane by less than a millionth of its length
+        for name, p in {"small": self.bracket(0.1), "large": self.bracket(50), "bar": s3d.rect(3000, 1)}.items():
+            for how, given in off.items():
+                placed = s3d.at(p, **given)
+                verbs = {"+": lambda: placed + s3d.circle(1), "-": lambda: s3d.circle(1) - placed,
+                         "mirror": lambda: s3d.mirror(placed), "wrap": lambda: s3d.wrap(placed)}
+                for verb, combine in verbs.items():
+                    with self.subTest(profile=name, placed=how, verb=verb):
+                        with self.assertRaisesRegex(ValueError, "can only be moved within its plane"):
+                            combine()
 
     def test_arcs_inside_poly(self):
         expected = 400 + math.pi * 100 / 2
