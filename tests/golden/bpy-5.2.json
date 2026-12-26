@@ -21,6 +21,7 @@
   "case:holes_and_pockets": "dd0a78c50089468e",
   "case:edge_treatments": "493761a2b362e4d9",
   "case:fillet_on_a_chamfer": "2f52ca5c71ea0d31",
+  "case:chamfers_wider_than_deep": "4a3ec273e37173eb",
   "case:shells": "8503ed172b03b7aa",
   "case:dented_cushion": "041f3abba1e47a2d",
   "case:blended_parts": "d490beba8b9668da",

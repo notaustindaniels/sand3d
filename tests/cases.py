@@ -190,6 +190,19 @@ def fillet_on_a_chamfer():
     s3d.fillet(disc, 4, edges="chamfer")
 
 
+@case("chamfer")
+def chamfers_wider_than_deep():
+    """Corners that turn out, that turn in, beside the facets of a round, and on lines a hole leaves across a top."""
+    s3d.chamfer(s3d.box("b", 40, 30, 20), 4, edges="top", angle=30)
+    ell = s3d.extrude("l", s3d.poly([(0, 0), (30, 0), (30, 10), (10, 10), (10, 30), (0, 30)]), 10)
+    s3d.chamfer(ell, 2, edges="top", d2=0.5)
+    shaft = s3d.cut(s3d.cylinder("s", 12, 10), s3d.at(s3d.box("flat", 20, 20, 30), x=14, z=-5))
+    s3d.chamfer(shaft, 2, edges="top", d2=0.5)
+    plate = s3d.box("p", 40, 20, 10)
+    s3d.hole(plate, 8, on=(0, 4))
+    s3d.chamfer(plate, 1.5, edges="p.top", d2=0.5)
+
+
 @case("shell")
 def shells():
     s3d.shell(s3d.box("o", 40, 30, 20), 2, open="top")

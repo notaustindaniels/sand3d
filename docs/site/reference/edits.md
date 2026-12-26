@@ -78,14 +78,14 @@ limits: Hole mouths are named hole; pocket floors and walls are pocket.bottom an
 sig: fillet(ob, r, edges="all")
 sig: chamfer(ob, d, edges="all", d2=None, angle=None)
 sig: soften(ob, r, angle=30)
-what: Fillet rounds named edges; chamfer cuts flat bevels along them. Soften rounds every edge whose adjoining faces turn by more than its angle threshold.
+what: Fillet rounds named edges; chamfer cuts flat bevels along them. Soften rounds every edge whose adjoining faces turn by its angle threshold or more.
 param ob: The solid to edit.
 param r: Rounding radius for fillet and soften.
 param edges: A name, space-separated names or a list, such as "top side" or ["hole", "cut"]. "all" means every named edge.
 param d, d2: Chamfer distance on both faces, or d on the face the edge is named after and d2 on the other.
 param angle: For chamfer, an alternative to d2: d2 = d * tan(angle), with 1 ≤ angle < 90 degrees. For soften, the threshold in degrees, default 30.
 toy: edits_edges | Top fillet, unequal top chamfer, and all sharp edges softened.
-limits: Rounding clamps where the radius does not fit and raises if it would leave the solid open. Chamfer's angle overrides d2 when both are supplied. Soften changes geometry; smooth changes shading only.
+limits: Rounding clamps where the radius does not fit and raises if it would leave the solid open. A chamfer width that does not fit is cut narrower, on its own face only: the angle changes with it. Chamfer's angle overrides d2 when both are supplied. Soften changes geometry; smooth changes shading only.
 :::
 
 ::: fiche shell

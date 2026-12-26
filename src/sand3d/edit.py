@@ -16,6 +16,7 @@ coplanar faces loses its names.
 import bisect
 import contextlib
 import contextvars
+import heapq
 import math
 import numbers
 import os
@@ -27,7 +28,7 @@ from copy import deepcopy
 import bpy
 import bmesh
 import numpy as np
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Vector, geometry
 from mathutils import noise as fields
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
@@ -1012,7 +1013,7 @@ def _retag(bm, new_faces, kind, name):
     return sorted(new)
 
 
-def _bevel(ob, edges, offset, segments, kind, radius=False, verb=None):
+def _bevel(ob, edges, offset, segments, kind, radius=False, verb=None, part=None):
     """Bevel the chosen edges by `offset` along each face; with `radius`, `offset` is a
     fillet radius and each edge is set back r·tan(φ/2) for its own bend φ — a true
     radius on a shallow edge as on a square one (edges are bevelled in groups of
@@ -1023,9 +1024,12 @@ def _bevel(ob, edges, offset, segments, kind, radius=False, verb=None):
     open, or closed by slivers the export's single precision folds open. Then every
     chosen edge is also bevelled in one operation, each at its own setback
     (`_bevel_weighted`), and that is kept if it is cleaner — fewer open edges, or as many
-    and fewer slivers. A bevel that still leaves the solid more open than it was raises."""
+    and fewer slivers. A bevel that still leaves the solid more open than it was raises.
+
+    `part`: the mesh to bevel, if it is not `ob`'s own."""
+    part = part or ob.data
     bm = bmesh.new()
-    bm.from_mesh(ob.data)
+    bm.from_mesh(part)
     bm.normal_update()
     chosen = _named_edges(ob, bm, edges) if not callable(edges) else edges(bm)
     groups, picks = {}, []
@@ -1043,7 +1047,7 @@ def _bevel(ob, edges, offset, segments, kind, radius=False, verb=None):
     if first[0] <= before[0] and first[1] <= before[1]:
         return result
     bm = bmesh.new()
-    bm.from_mesh(ob.data)
+    bm.from_mesh(part)
     again = _bevel_weighted(ob, bm, picks, segments, kind)
     if (_open_edges(again[0]), _slivers(again[0])) < first:
         result[0].free()
@@ -1234,68 +1238,642 @@ def chamfer(ob, d, edges="all", d2=None, angle=None):
 
     Cut the edges named `edges` by `d` on both faces; or `d` on the face the edge is
     named after (`top` for a top edge) and `d2` on the other — or the other at `angle`
-    degrees from it."""
+    degrees from it. A width that does not fit is cut narrower, on its own face only: the
+    angle changes with it."""
     _solids("chamfer", ob)
     if angle is not None:
         if not 1 <= angle < 90:
             raise ValueError(f"chamfer: angle is the face angle in degrees, from 1 up to 90, not {angle:.4g}"
                              + (" — radians? give degrees" if 0 < angle < 1 else ""))
         d2 = d * math.tan(math.radians(angle))
+    if not isinstance(edges, str):
+        edges = _names(edges)       # an iterator can be read only once
     base = d if d2 is None else min(d, d2)   # cut equal first, as far as both faces allow
-    bm, faces = _bevel(ob, edges, base, 1, "chamfer", verb="chamfer")
-    if d2 is not None and (abs(d2 - base) > _core.mm(1e-9) or abs(d - base) > _core.mm(1e-9)):
-        _stretch(bm, faces, base, d, d2)
+    uneven = d2 is not None and (abs(d2 - base) > _core.mm(1e-9) or abs(d - base) > _core.mm(1e-9))
+    part = _numbered(ob, edges) if uneven else ob.data
+    try:
+        bm, faces = _bevel(ob, edges, base, 1, "chamfer", verb="chamfer", part=part)
+        if uneven:
+            whole = _open_edges(bm)
+            _stretch(ob, part, bm, faces, edges, base, d, d2)
+            if _open_edges(bm) > whole:     # two edges met in one: rather the equal cut
+                bm.free()
+                bm, _ = _bevel(ob, edges, base, 1, "chamfer", verb="chamfer")
+    finally:
+        if uneven:
+            bpy.data.meshes.remove(part)
     _sort_mesh(bm)
     _replace_mesh(ob, bm)
     return ob
 
 
-def _stretch(bm, strip, base, d, d2):
-    """Move the rails of an equal chamfer cut `base` deep: the one on the face the edge
-    is named after to `d` off the edge it replaced, the other to `d2` — each within its
-    own face, square to the rail, away from the edge."""
-    caps = [lay for lay in bm.faces.layers.bool.values()
-            if lay.name.startswith(_core.FACE_TAG) and _is_cap(lay.name[len(_core.FACE_TAG):])]
-    strip = [f for f in strip if f.is_valid and len(f.verts) == 4]
-    chamfer_faces = set(strip)
+def _near(bm):
+    """How near two points of `bm` are that a cut may have put in one place."""
+    return max(_core.mm(WELD) * 10, _noise(max((abs(c) for v in bm.verts for c in v.co), default=0.0)))
+
+
+#: Internal attributes of a chamfer under way: the number of each flat and each edge in the part, from 1 — what a
+#: bevel leaves of a flat keeps its number, and the rails either side of a bevel's face take that of the edge they
+#: replace — and which points are no corner of the part.
+FACE_NUMBER, EDGE_NUMBER, BETWEEN = "s3d~face", "s3d~edge", "s3d~between"
+
+
+def _numbered(ob, edges):
+    """A copy of `ob`'s mesh with its flats and edges numbered (`FACE_NUMBER`), and those points marked, on the flats at
+    the edges `edges`, that are no corner of the part: a boolean leaves points on straight edges, where a line across
+    a flat ends (`_join`), and inside a flat, where such lines meet."""
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    for elements, key in ((bm.faces, FACE_NUMBER), (bm.edges, EDGE_NUMBER), (bm.verts, BETWEEN)):
+        elements.layers.int.new(key)
+    for elements, key in ((bm.faces, FACE_NUMBER), (bm.edges, EDGE_NUMBER)):
+        for x in elements:
+            x[elements.layers.int[key]] = x.index + 1
     bm.normal_update()
-    moves = {}
-    for f in strip:
-        side = {v: any(g[lay] for g in v.link_faces if g not in chamfer_faces for lay in caps) for v in f.verts}
-        on_cap = [v for v in f.verts if side[v]]
-        off_cap = [v for v in f.verts if not side[v]]
-        if len(on_cap) != 2 or len(off_cap) != 2:
+    number, between = bm.faces.layers.int[FACE_NUMBER], bm.verts.layers.int[BETWEEN]
+    names, tags = bm.faces.layers.bool.values(), bm.edges.layers.bool.values()
+    near, seen = _near(bm), set()
+    for face in {f: None for e in _named_edges(ob, bm, edges) for v in e.verts for f in v.link_faces}:
+        if face not in seen:
+            pieces, *_ = _whole(face, (), names)
+            flat = next((f[number] for f in pieces if f in seen), face.index + 1)   # a twisted side goes on past them
+            seen.update(pieces)
+            for f in pieces:
+                f[number] = flat
+            for v in {v: None for f in pieces for v in f.verts}:
+                real = [e for e in v.link_edges if len(e.link_faces) != 2 or not _alike(*e.link_faces, names)]
+                if len(real) == 2 and all(real[0][lay] == real[1][lay] for lay in tags):
+                    a, b = (e.other_vert(v).co - v.co for e in real)
+                    v[between] = a.dot(b) < 0 and a.cross(b).length < near * (a - b).length
+                elif not real:
+                    v[between] = True
+    part = bpy.data.meshes.new("_s3d_chamfer")
+    bm.to_mesh(part)
+    bm.free()
+    return part
+
+
+def _replaced(ob, part, bm, strip, edges):
+    """What each face of `strip` replaced in the mesh `part`: {face: (the edge's side on the cap it is named after, its
+    side on the other face)}, a side being (a point of the edge, the way off it within that face, the face's normal,
+    its flat's number) — or None: an edge named after neither of its faces, or after both, is cut equal, and so is one
+    that does not bend. A face not in it fills a corner."""
+    old = bmesh.new()
+    old.from_mesh(part)
+    old.normal_update()
+    asked = {name.split(".")[-1] for name in _names(edges) or ()}
+    caps = [(lay, name.split(".")[-1]) for lay in old.faces.layers.bool.values()
+            if lay.name.startswith(_core.FACE_TAG) and _is_cap(name := lay.name[len(_core.FACE_TAG):])]
+    lines, flat = {}, old.faces.layers.int[FACE_NUMBER]
+    for e in _named_edges(ob, old, edges):
+        if len(e.link_loops) != 2:
             continue
-        for rail, other, target in ((off_cap, on_cap, d2), (on_cap, off_cap, d)):
-            if abs(target - base) < _core.mm(1e-12):
+        bounds = [{cap for lay, cap in caps if loop.face[lay]} for loop in e.link_loops]
+        first = next((one for one, two in ([bool(b & asked) for b in bounds], [bool(b) for b in bounds])
+                      if one != two), None)
+        sides = []
+        for loop in e.link_loops:
+            a = loop.vert.co.copy()
+            along = (loop.link_loop_next.vert.co - a).normalized()
+            way = loop.face.normal.cross(along).normalized()
+            sides.append((a, way, along.cross(way), loop.face[flat]))   # a twisted face's normal is not square to it
+        if first is None or sides[0][2].dot(sides[1][2]) > 1 - 1e-6:     # or it does not bend: nothing tells its sides
+            sides = None
+        lines[e.index + 1] = ([v.co.copy() for v in e.verts], sides if first or not sides else sides[::-1])
+    old.free()
+    number = bm.edges.layers.int[EDGE_NUMBER]
+    found = {}
+    for f in strip:
+        # a rail laid on another edge, or on another rail, may have taken the number of that one
+        numbers = {e[number]: None for e in f.edges if e[number] in lines}
+        if numbers:
+            middle = f.calc_center_median()
+            found[f] = lines[min(numbers, key=lambda i: (
+                middle - geometry.intersect_point_line(middle, *lines[i][0])[0]).length)][1]
+    return found
+
+
+def _alike(f, g, names):
+    """Whether two faces that share an edge are pieces of one flat: in one plane, under the same names."""
+    return f.normal.dot(g.normal) > 1 - 1e-6 and all(f[lay] == g[lay] for lay in names)
+
+
+def _whole(face, new, names):
+    """The flat `face` belongs to: (its pieces, its normal, its rims). A boolean leaves a flat in pieces, and so does a
+    hole: they are the faces from `face` on that are `_alike`, none of them of `new`. The rims are the edges round
+    them, as (from, to), with the flat on their left."""
+    pieces, known = [face], {face}
+    for f in pieces:
+        for g in (g for e in f.edges for g in e.link_faces):
+            if g not in known and g not in new and _alike(face, g, names):
+                known.add(g)
+                pieces.append(g)
+    return pieces, face.normal.copy(), [
+        (loop.vert, loop.link_loop_next.vert) for f in pieces for loop in f.loops
+        if len(loop.edge.link_faces) != 2 or not known.issuperset(loop.edge.link_faces)]
+
+
+def _join(bm, faces, new, names):
+    """Take away the points left on the rims of the flats `faces` belong to where a line across them ends, and those
+    lines, as far as the holes allow: no edge of the part ends there, and a rail must not stop there either."""
+    between, seen = bm.verts.layers.int[BETWEEN], set()
+    for face in faces:
+        if face.is_valid and face not in seen:
+            pieces, _, rims = _whole(face, new, names)
+            seen.update(pieces)
+            points = {v: None for rim in rims for v in rim if v[between]}
+            seams = [e for e in _within(pieces) if any(v in points for v in e.verts)]
+            if seams:
+                bmesh.ops.dissolve_edges(bm, edges=seams, use_verts=False, use_face_split=False)
+            points = [v for v in points if v.is_valid and len(v.link_edges) == 2]
+            if points:
+                bmesh.ops.dissolve_verts(bm, verts=points)
+    bm.normal_update()
+
+
+def _within(faces):
+    """The edges between two of `faces`."""
+    known = set(faces)
+    return [e for e in {e: None for f in faces for e in f.edges}
+            if len(e.link_faces) == 2 and known.issuperset(e.link_faces)]
+
+
+def _filled(rims, normal, at, room=0.0, was=()):
+    """Triangles, as points, that fill the flat with the edges `rims` round it, each point where `at` puts it. None:
+    laid so it would cross itself, touch itself or turn over, or be narrower than `room` somewhere — except between
+    points of `was`, where it already is."""
+    known = dict.fromkeys(rim for rim in rims if rim[0] != rim[1])
+    rims = [(a, b) for a, b in known if (b, a) not in known]    # there and back again: nothing between
+    points = list(dict.fromkeys(v for rim in rims for v in rim))
+    if not rims:
+        return []
+    x = normal.orthogonal().normalized()
+    y = normal.cross(x)
+    index = {v: i for i, v in enumerate(points)}
+    rims = [(index[a], index[b]) for a, b in rims]
+    laid, _, triangles, *_ = _core.triangulate([(at(v).dot(x), at(v).dot(y)) for v in points], rims, 0, 1e-6)
+    if len(laid) != len(points):
+        return None
+    beside = {(t[i - 1], t[i]): t for t in map(tuple, triangles) for i in range(3)}
+    found, queue = {}, [beside.get(rim) for rim in rims]
+    rims = set(rims)
+    for t in queue:
+        if t is None:
+            return None
+        if t not in found:
+            found[t] = None
+            for a, b in ((t[i - 1], t[i]) for i in range(3)):
+                if (b, a) in rims and (a, b) not in rims:
+                    return None
+                if (a, b) not in rims:
+                    queue.append(beside.get((b, a)))
+
+    def narrow(at, p, q, r):
+        side, to = at[q] - at[p], at[r] - at[p]
+        return side.length < room or (p, q) in rims and 0 < to.dot(side) < side.length_squared \
+            and side.cross(to) < room * side.length
+    old = {index[v]: Vector((v.co.dot(x), v.co.dot(y))) for v in was if v in index}
+    for a, b, c in found if room else ():
+        for three in ((a, b, c), (b, c, a), (c, a, b)):
+            if narrow(laid, *three) and not (old.keys() >= {*three} and narrow(old, *three)):
+                return None
+    return [[points[i] for i in t] for t in found]
+
+
+def _merged(places, sliver):
+    """The points of {point: its place} within `sliver` of one before them: {the point: that one}."""
+    points, tree, into = list(places), KDTree(len(places)), {}
+    for i, v in enumerate(points):
+        tree.insert(places[v], i)
+    tree.balance()
+    for i, v in enumerate(points):
+        if v not in into:
+            into.update((points[j], v) for _, j, _ in tree.find_range(places[v], sliver)
+                        if j > i and points[j] not in into)
+    return into
+
+
+#: The cosine of the bend past which two rails meet at a corner; short of it they may be facets of a curve.
+#: 30°, less a hair: a dodecagon turns by just that at each of its points, and all of them are corners.
+CORNER = math.cos(math.radians(29.9))
+#: The sine of 1°: a rail, an edge or a face turned less than that from another runs along it.
+ALONG = math.sin(math.radians(1))
+
+
+class _Rails:
+    """Rails of an equal chamfer that move together, for they share a point or a flat, and where their points go as
+    their side is cut wider, up to `goal`. `cuts`: for each, (the chamfer's face, the rail, a point of the edge it
+    replaced, the way off that edge); `new`: the faces of the chamfer, `soft`: those that follow their points; `flats`:
+    what the rails need room on (`_whole`); `near`, `sliver`: how near two points are that are one, and two that must
+    not stay two.
+
+    Where two rails meet at a corner, turning out or in, their point goes where it is as far
+    as asked from both the edges they replaced. On a curve — a facet that bends by less than
+    30° at both its ends — it takes the mean of the two ways. On an edge between two old faces
+    it slides along that edge: any other way would bend them. A rail used up on the way, as
+    the first facet of a round beside a corner may be, becomes one point, where the rails
+    either side of it meet."""
+
+    def __init__(self, cuts, new, soft, base, goal, flats, near, sliver):
+        self.goal, self.flats, self.sliver = goal, flats, sliver
+        self.held = False   # by a point that can go nowhere
+        self.asks = {}      # a point: for each rail at it, (the point, the other end, the way off, how far off it is)
+        self.spans = []     # what can be used up: (a point, the next, the way between them, whether that is a rail)
+        self.edges = []     # what the rails replaced: (a point of the rail, one of the edge, the way off, the way along
+                            # it, from where to where on that)
+        for f, rail, a, way in cuts:
+            loop = next(loop for loop in rail.link_loops if loop.face is not f)
+            n = loop.face.normal
+            ends = [v for v in f.verts if v in rail.verts]
+            t = (ends[1].co - ends[0].co).normalized()
+            for v, end in (ends, ends[::-1]):
+                u, off = way, (v.co - a).dot(way)
+                if off < near:      # left on the edge, as at the foot of a step: there it stays
+                    continue
+                if abs(off - base) < near:
+                    partner = min((o for o in f.verts if o not in ends), key=lambda o: (o.co - v.co).length)
+                    u = v.co - partner.co
+                    u = u - n * u.dot(n)
+                    u = (u - t * u.dot(t)).normalized()
+                    u, off = (u, base) if (u - way).length < 1e-4 else (way, off)
+                self.asks.setdefault(v, []).append((v, end, u, off))
+            along = way.cross(n)        # as the edge ran: the equal cut may have left the rail askew
+            on = [(v.co - a).dot(along) for v in f.verts]
+            if (ends[0].co - a).dot(way) > -near:   # or the equal cut leans there already
+                self.edges.append((ends[0], a, way, along, min(on), max(on)))
+            self.spans.append((*ends, along if loop.vert is ends[0] else -along, True))
+        widths = [min(off, goal) for asks in self.asks.values() for _, _, _, off in asks] or [goal]
+        self.base = min(widths)
+        # the share of the way at which they are alike, none narrower than the equal cut left it
+        self.least = (min(base, max(widths)) - self.base) / (goal - self.base) if goal > self.base else 0.0
+        bends = {v: asks[0][2].dot(asks[1][2]) for v, asks in self.asks.items() if len(asks) == 2}
+        self.curve = {v for v, bend in bends.items() if CORNER <= bend and all(ask[3] == base for ask in self.asks[v])
+                      and any(CORNER <= bends.get(end, -1) < FLAT for _, end, _, _ in self.asks[v])}
+        creases = {v: self.crease(v, new, soft) for v in self.asks}
+        self.ends = {}      # a point: the spans that end at it
+        for k, (a, b, _, _) in enumerate(self.spans):
+            self.ends.setdefault(a, []).append(k)
+            self.ends.setdefault(b, []).append(k)
+        self.apart = {v: self.run({v: None}, self.asks.get(v, []), creases.get(v, []))
+                      or ({v: None}, [], [], v.co.copy(), Vector()) for v in self.ends}
+        self.first = sorted(filter(None, (self.due(k, self.apart) for k in range(len(self.spans)))))
+
+    def crease(self, v, new, soft):
+        """The edge between two old faces that the point `v` slides along, as [(v, its other end, the way there)]; []
+        if there is none. The chamfer is `held` where a third old face ends at `v`, as when the equal cut used up the
+        facet between two others: whichever way `v` went, one of them would bend. A triangle less than 30° off that
+        way follows: the sides of a twisted part are made of those."""
+        best, found, ways = ALONG, None, [way for _, _, way, _ in self.asks[v]]
+        for e in sorted(v.link_edges, key=lambda e: e.other_vert(v).co[:]):
+            if len(e.link_faces) == 2 and not soft.intersection(e.link_faces) \
+                    and e.calc_face_angle(0) >= math.radians(1):
+                along = (e.other_vert(v).co - v.co).normalized()
+                pull = min(abs(way.dot(along)) for way in ways)
+                if pull > best:
+                    best, found = pull, (e, e.other_vert(v), along)
+        rest = [g for g in v.link_faces if g not in new and (found is None or g not in found[0].link_faces)]
+        self.held |= any(abs(g.normal.dot(way)) > (0.5 if len(g.verts) == 3 else ALONG)
+                         for g in rest for way in ([found[2]] if found else ways))
+        if found is None:
+            return []
+        self.spans.append((v, *found[1:], False))
+        return [(v, *found[1:])]
+
+    def spot(self, points, asks, creases, width):
+        """Where `points`, one by now, stand with the side cut `width` wide. None: nowhere is right for `asks`."""
+        if not asks or len(creases) > 1 or any(v not in self.asks for v in points):
+            return None
+        if creases:
+            (v, _, along), = creases
+            if min(abs(way.dot(along)) for _, _, way, _ in asks) < ALONG:
+                return None
+            if any(p is not v or way.cross(along).length > 1e-5 for p, _, way, _ in asks):
+                return v.co + along * (sum((way.dot(p.co - v.co) + width - off) / way.dot(along)
+                                           for p, _, way, off in asks) / len(asks))
+        (p, _, u, x), (q, _, w, y) = min(((a, b) for a in asks for b in asks),
+                                         key=lambda two: two[0][2].dot(two[1][2]))
+        c = u.dot(w)
+        if c >= FLAT or len(points) == 1 and p in self.curve:
+            return sum((v.co + way * (width - off) for v, _, way, off in asks), Vector()) / len(asks)
+        if c < -0.99999:            # face to face: nothing is left between them
+            return None
+        x, y = width - x, width - y + w.dot(q.co - p.co)
+        both, across = u + w, w - u     # at right angles: exact even where the two ways are nearly one, or opposite
+        return p.co + both * ((x + y) / both.length_squared) + across * ((y - x) / across.length_squared)
+
+    def run(self, points, asks, creases):
+        """`points`, one by now: with what the rails left at it ask and the edges it is on, where it stands at
+        `base` and its way from there to `goal`. None: there is no such place."""
+        asks = [ask for ask in asks if ask[1] not in points]
+        start, stop = (self.spot(points, asks, creases, width) for width in (self.base, self.goal))
+        return None if start is None else (points, asks, creases, start, stop - start)
+
+    def due(self, k, runs):
+        """When the span `k` is used up, as a share of the way from `base` to `goal`; `k`; when it is a sliver.
+        None: not on this way."""
+        a, b, along, _ = self.spans[k]
+        if runs[a] is runs[b]:
+            return None
+        (*_, p, u), (*_, q, w) = runs[a], runs[b]
+        length, loss = (q - p).dot(along), (u - w).dot(along)
+        if loss <= 0 or length - loss >= self.sliver:
+            return None
+        return max(length, 0.0) / loss, k, max(length - self.sliver, 0.0) / loss
+
+    def widen(self, share=1.0):
+        """The side cut `share` of the way from `base` to `goal`, or until nothing is left of a flat at one place: the
+        run each point is in, that share, and whether the flat closed there, its last points meeting in one."""
+        runs, due = dict(self.apart), {event[1]: event for event in self.first if event[2] <= share}
+        queue, reached = list(due.values()), 0.0
+        while queue:
+            event = heapq.heappop(queue)
+            when, k, _ = event
+            if due[k] is not event:     # its ends go another way since
                 continue
-            along = rail[1].co - rail[0].co
-            if along.length < _core.mm(1e-12):
+            a, b, _, rail = self.spans[k]
+            one, two = runs[a], runs[b]
+            run = self.run({**one[0], **two[0]}, one[1] + two[1], one[2] + two[2]) if rail else None
+            reached = max(reached, min(when, share))
+            if run is None or self.shut(run, runs):
+                gap = (two[3] + two[4] * reached) - (one[3] + one[4] * reached)
+                return runs, reached, gap.length <= self.sliver
+            runs.update(dict.fromkeys(run[0], run))
+            for j in {j for v in run[0] for j in self.ends[v]}:
+                due[j] = self.due(j, runs)
+                if due[j] is not None and due[j][2] <= share:
+                    heapq.heappush(queue, due[j])
+        return runs, share, True
+
+    @staticmethod
+    def shut(run, runs):
+        """Whether the two sides of a flat that meet at `run`, two rails or a rail and the edge they slide along, both
+        lead to one other point: nothing is left between them."""
+        _, asks, creases, *_ = run
+        ends = [id(runs[end]) for _, end, _, _ in asks]
+        return any(id(runs[end]) in ends for _, end, _ in creases) if creases else len(ends) > 1 == len(set(ends))
+
+    def placed(self, share):
+        """The side cut `share` of the way, as far as `widen` goes: ({point: its place}, {point: the one it met}).
+        None: a flat would not close, or the cut lean over."""
+        runs, share, closed = self.widen(share)
+        width = self.base + share * (self.goal - self.base)
+        places = {}
+        for v, run in runs.items():
+            place = self.spot(*run[:3], width)
+            places[v] = v.co.copy() if place is None else place
+        if not closed or self.leans(places):
+            return None
+        return places, _merged(places, self.sliver)
+
+    def leans(self, places):
+        """Whether the cut would lean over what is not the part by more than a hundredth of its width: where a hole
+        breaks through an edge, the first facets of its rim are used up, and may end in a point behind them."""
+        for v, a, way, along, start, stop in self.edges:
+            behind, at = way.dot(a - places[v]), along.dot(places[v] - a)
+            if behind > 0 and behind * min(1, (stop - start) / max(at - start, stop - at)) > self.goal / 100:
+                return True
+        return False
+
+    def tight(self, flats, share):
+        """Which of `flats`, places in `self.flats`, would cross themselves or turn over with the side cut `share` of
+        the way, or leave less than a sliver's room between two of their edges."""
+        placed = self.placed(share)
+        if placed is None:
+            return set(flats)
+        places, into = placed
+        met = set(into.values())
+        out = set()
+        for i in flats:
+            _, normal, rims = self.flats[i]
+            rims = [(into.get(a, a), into.get(b, b)) for a, b in rims]
+            lone = {v for a, b in rims if a != b for v in (a, b) if v not in met}
+            if _filled(rims, normal, lambda v: places.get(v, v.co), self.sliver, lone) is None:
+                out.add(i)
+        return out
+
+    def settle(self, whole=False):
+        """{point: its place} with the side cut to `goal`, or as wide as its flats have room for. {}: no wider than the
+        equal cut left it — unless that crosses itself — or, asked for the `whole` way, not to `goal`."""
+        if self.held or whole and (self.widen()[1] < 1 or self.tight(range(len(self.flats)), 1.0)):
+            return {}
+        share, tight, least = 1.0, set(), self.least
+        while more := self.tight(range(len(self.flats)), share):    # a hole or the far side of a notch is in the way
+            tight |= more
+            if any(_filled(rims, normal, lambda v: v.co) is None for _, normal, rims in (self.flats[i] for i in more)):
+                least = 0.0
+            fits, step = least, share - least
+            if fits and self.tight(tight, fits):
+                return {}
+            while step * (self.goal - self.base) > self.sliver / 2:
+                step /= 2
+                if not self.tight(tight, fits + step):
+                    fits += step
+            if not fits:
+                return {}
+            share = fits
+        places, into = self.placed(share)
+        return {v: places[into.get(v, v)] for v in self.asks}
+
+
+def _together(things):
+    """The positions in `things`, lists, of those that have an entry in common, directly or through others: in
+    groups."""
+    parent = {}
+
+    def root(x):
+        while parent.setdefault(x, x) != x:
+            parent[x] = x = parent[parent[x]]
+        return x
+    for first, *others in things:
+        for other in others:
+            parent[root(other)] = root(first)
+    groups = {}
+    for i, (first, *_) in enumerate(things):
+        groups.setdefault(root(first), []).append(i)
+    return list(groups.values())
+
+
+def _stretch(ob, part, bm, strip, edges, base, d, d2):
+    """Move the rails of an equal chamfer cut `base` deep to where they were asked: `d` off the edge they replaced on
+    the face it is named after, `d2` on the other — each within its own face, square to that edge (`_Rails`). Widths
+    that do not fit are cut to the widest that do, alike for all rails on one flat, but none narrower than the equal
+    cut left it, unless that crosses itself. Only a cut on a facet of a round too narrow for it stays as it was, where
+    that lets the rest go all the way."""
+    number, names = bm.faces.layers.int[FACE_NUMBER], bm.faces.layers.bool.values()
+    near = _near(bm)
+    sliver = max(_core.mm(SLIVER), near)
+    replaced = _replaced(ob, part, bm, strip, edges)
+    for f in strip:
+        f[number] = -1      # a weld makes faces anew: tells the chamfer's from the old ones
+    cut = [f for f in strip if replaced.get(f) is not None]
+    new, soft = set(strip), {f for f in strip if replaced.get(f, True) is not None}
+
+    def ends_of(f, side):
+        """The points of the chamfer's face `f` on that side of the edge it replaced, in line along it. One left on
+        the edge, as at the foot of a step, is on this side only where it takes that to make a rail."""
+        (a, way, n, _), (_, _, m, _) = replaced[f][side], replaced[f][1 - side]
+        off = {v: abs((v.co - a).dot(m)) - abs((v.co - a).dot(n)) for v in f.verts}
+        ends = [v for v in f.verts if off[v] > near]
+        if len(ends) < 2:
+            ends = [v for v in f.verts if off[v] > -near]
+        return sorted(ends, key=lambda v: (v.co - a).dot(way.cross(n)))
+
+    def rails(side):
+        """The rails on that side, as `_Rails` takes them, and the points that can go no further."""
+        cuts, stuck = [], set()
+        for f in cut:
+            a, way, n, i = replaced[f][side]
+            ends = ends_of(f, side)
+            rail = [bm.edges.get(two) for two in zip(ends, ends[1:])]   # several, where a line across a flat ends at it
+            if rail and all(e is not None and any(g[number] == i or g.normal.dot(n) > 1 - 1e-6
+                                                  for g in e.link_faces if g not in new) for e in rail):
+                cuts.extend((f, e, a, way) for e in rail)
+            elif len(ends) > 1:     # the equal cut used its face up, or ran into something
+                stuck.update(ends)
+        return cuts, stuck
+
+    def beside(cuts):
+        """The old faces at the points of these rails."""
+        return {g: None for _, rail, *_ in cuts for v in rail.verts for g in v.link_faces if g not in new}
+
+    def others(cuts, goal):
+        """Those of `cuts` that need not wait for one on a facet of a round, the first beside a corner, that is narrower
+        than `goal` — []: there is none. Two that meet on an edge between two flats go alike; at a corner of one flat
+        each goes its own width."""
+        flat = [next(on[g] for g in rail.link_faces if g is not f) for f, rail, *_ in cuts]
+        bends = {i: [e.verts[:] for g in flats[i][0] for e in g.edges for h in e.link_faces
+                     if h not in new and CORNER < g.normal.dot(h.normal) < FLAT] for i in dict.fromkeys(flat)}
+        short = {i: None for i, (_, _, a, way) in enumerate(cuts) if any(
+            all(base + near < (v.co - a).dot(way) < goal - near for v in two) for two in bends[flat[i]])}
+        if not short:
+            return []
+        at, queue = {}, list(short)
+        for i, (_, rail, *_) in enumerate(cuts):
+            for v in rail.verts:
+                at.setdefault(v, []).append(i)
+        for i in queue:
+            more = [j for v in cuts[i][1].verts for j in at[v] if j not in short and flat[j] != flat[i]]
+            short.update(dict.fromkeys(more))
+            queue.extend(more)
+        return [cut for i, cut in enumerate(cuts) if i not in short]
+
+    moves = [(side, goal) for side, goal in enumerate((d, d2))
+             if any(abs((v.co - replaced[f][side][0]).dot(replaced[f][side][1]) - goal) > near
+                    for f in cut for v in ends_of(f, side))]
+    _join(bm, {g: None for side, _ in moves for f in cut for v in ends_of(f, side) for g in v.link_faces
+               if g not in new}, new, names)
+    moves = [(goal, *rails(side)) for side, goal in moves]
+    flats, on = [], {}      # what the rails need room on; on which of them a face is
+    for g in (g for _, cuts, _ in moves for g in beside(cuts)):
+        if g not in on:
+            flats.append(_whole(g, new, names))
+            on.update(dict.fromkeys(flats[-1][0], len(flats) - 1))
+    groups = []
+    for goal, cuts, stuck in moves:
+        for group in _together([[*cut[1].verts, *(on[g] for g in beside([cut]))] for cut in cuts]):
+            group = [cuts[i] for i in group]
+            if not stuck.isdisjoint(v for cut in group for v in cut[1].verts):
                 continue
-            t = along.normalized()
-            edge = next((e for e in rail[0].link_edges if e.other_vert(rail[0]) is rail[1]), None)
-            faces = [g for g in edge.link_faces if g is not f] if edge else []
-            if not faces:
-                continue
-            n = faces[0].normal
-            for v in rail:
-                partner = min(other, key=lambda o: (o.co - v.co).length)
-                u = v.co - partner.co
-                u = u - n * u.dot(n)
-                u = u - t * u.dot(t)
-                if u.length > _core.mm(1e-12):
-                    moves.setdefault(v, []).append(v.co + u.normalized() * (target - base))
-    for v, targets in moves.items():
-        v.co = sum(targets, Vector()) / len(targets)
+            here = dict.fromkeys(on[g] for g in beside(group))
+            some = others(group, goal)
+            still = {f for f, *_ in group}.difference(f for f, *_ in some) if some else ()      # like old faces, then
+            groups.append((here, *(
+                _Rails(few, new.difference(left), soft.difference(left), base, goal, [flats[i] for i in here], near,
+                       sliver) for few, left in ((group, ()), (some, still)) if few)))
+    ends, touched = {}, {}      # the points that may meet, and whether each has moved; the flats they are on
+    for here, group, *some in groups:
+        places = some and (group.settle(True) or some[0].settle(True)) or group.settle()
+        for v, place in places.items():
+            v.co = place
+        if places:
+            ends.update((v, v in places) for v in group.ends)
+            touched.update(here)
+    into = _merged({v: v.co for v in sorted(ends, key=ends.get)}, sliver)       # onto those that stand still
+    _refill(bm, [flats[i] for i in touched], into, sliver)
+    _name_rails(bm, part, into, _core.given_name(ob))
+    for elements, key in ((bm.faces, FACE_NUMBER), (bm.edges, EDGE_NUMBER), (bm.verts, BETWEEN)):
+        elements.layers.int.remove(elements.layers.int[key])
+
+
+def _refill(bm, flats, into, sliver):
+    """Weld the points `into` maps to others, and lay the `flats` anew that this changes, or whose pieces no longer
+    fit."""
+    anew = []
+    for pieces, normal, rims in flats:
+        merged = [(into.get(a, a), into.get(b, b)) for a, b in rims]
+        if merged != rims or len(pieces) > 1 and any(
+                _filled([(loop.vert, loop.link_loop_next.vert) for loop in f.loops], normal, lambda v: v.co, sliver)
+                is None for f in pieces):
+            triangles = _filled(merged, normal, lambda v: v.co)
+            if triangles is not None:
+                corners = {into.get(loop.vert, loop.vert): loop for f in pieces for loop in f.loops}
+                spare = [bm.verts.new() for _ in range(max(3, len(corners)))]
+                like = bm.faces.new(spare, pieces[0])       # holds its names and UVs meanwhile
+                for loop, was in zip(like.loops, corners.values()):
+                    loop.copy_from(was)
+                anew.append((triangles, like, dict(zip(corners, like.loops))))
+                bmesh.ops.delete(bm, geom=pieces, context="FACES_KEEP_BOUNDARY")
+    if into:
+        twins = {}      # two faces laid back to back have nothing between them: a weld would keep one of the two
+        for f in {f: None for two in into.items() for v in two for f in v.link_faces}:
+            twins.setdefault(frozenset(into.get(v, v) for v in f.verts), []).append(f)
+        for f in [f for at, faces in twins.items() if len(at) > 2 and len(faces) == 2 for f in faces]:
+            bm.faces.remove(f)
+        bmesh.ops.weld_verts(bm, targetmap=into)
+    for triangles, like, corners in anew:
+        faces = [bm.faces.new(t, like) for t in triangles]
+        for loop in (loop for f in faces for loop in f.loops):
+            loop.copy_from(corners[loop.vert])
+        seams = _within(faces)
+        if seams:
+            bmesh.ops.dissolve_edges(bm, edges=seams, use_verts=False, use_face_split=False)
+    if anew:
+        bmesh.ops.delete(bm, geom=[v for _, like, _ in anew for v in like.verts], context="VERTS")
+    loose = [e for e in bm.edges if not e.link_faces]       # nothing is left on either side of it
+    if loose:
+        bmesh.ops.delete(bm, geom=loose, context="EDGES")
+
+
+def _name_rails(bm, part, into, name):
+    """Name the chamfer's rails by `_retag`'s rule where the equal cut's names no longer hold: at the points others were
+    welded `into`, for a rail laid on another edge is that edge too, and bounds other faces than it did; and where one
+    was cut too shallow for a name, but is no more. Where no face of the chamfer is left at one, it is the edge of
+    `part` that it replaced, under its names."""
+    number, edge = bm.faces.layers.int[FACE_NUMBER], bm.edges.layers.int[EDGE_NUMBER]
+    layers = {lay.name[len(_core.EDGE_TAG):]: lay for lay in bm.edges.layers.bool.values()
+              if lay.name.startswith(_core.EDGE_TAG)}
+    caps = {tag: lay for lay in bm.faces.layers.bool.values() if lay.name.startswith(_core.FACE_TAG)
+            and _is_cap(tag := lay.name[len(_core.FACE_TAG):])}
+    if "chamfer" not in layers:
+        return
+    bm.normal_update()
+    bm.edges.index_update()
+    rails = {e: None for v in into.values() if v.is_valid for e in v.link_edges}
+    rails.update((e, None) for f in bm.faces if f[number] < 0 for e in f.edges if not e[layers["chamfer"]])
+    add = {}
+    for e in rails:
+        ours = [f[number] < 0 for f in e.link_faces]
+        if any(ours):
+            if e[layers["chamfer"]] or not all(ours) and e.calc_face_angle(0) > math.radians(10):
+                add[e.index] = {"chamfer", f"{name}.chamfer"} | {tag for tag, lay in caps.items()
+                                                                 if any(f[lay] for f in e.link_faces)}
+            for lay in layers.values():
+                e[lay] = False
+            e.smooth = True
+        elif e[edge]:
+            for lay in layers.values():
+                was = part.attributes.get(lay.name)
+                e[lay] = was is not None and was.data[e[edge] - 1].value
+    _core.add_tags(bm, {}, add)
 
 
 def soften(ob, r, angle=30):
     """Round all sharp edges.
 
-    Round every edge whose faces meet at more than `angle` degrees to radius `r` — a
+    Round every edge whose faces meet at `angle` degrees or more to radius `r` — a
     whole object eased, the way a moulded or worn part is."""
     _solids("soften", ob)
-    limit = math.radians(angle)
+    limit = math.radians(angle - 0.01)   # `chamfer(angle=30)` leaves edges of just that: all of them, or none
 
     def sharp(bm):
         bm.normal_update()
