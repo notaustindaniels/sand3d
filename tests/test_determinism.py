@@ -114,6 +114,27 @@ print(digest(None), flush=True)
                                   text=True, check=True, timeout=120).stdout for seed in ("11", "37")]
         self.assertEqual(results[0], results[1])
 
+    def test_bevels_of_unequal_bends_in_two_fresh_processes(self):
+        code = """
+import sand3d as s3d
+import sys
+sys.path.insert(0, 'tests')
+from harness import digest
+from test_every_edge import SOLIDS, VERBS, drawn, pinned
+for i, (make, _) in enumerate(SOLIDS.values()):
+    for j, verb in enumerate(VERBS):
+        s3d.at(verb(make(), 1), x=60 * i, y=60 * j)
+s3d.at(s3d.fillet(drawn(6), 1), y=-60)
+s3d.at(s3d.fillet(pinned(s3d.box("plate", 60, 50, 10)), 2), y=-120)
+s3d.at(s3d.fillet(pinned(s3d.extrude("plate", s3d.polygon(6, 60), 10)), 2), y=-180)
+print(digest(None), flush=True)
+"""
+        results = [subprocess.run([sys.executable, "-c", code], cwd=ROOT,
+                                  env={**os.environ, "PYTHONPATH": str(ROOT / "src"),
+                                       "PYTHONHASHSEED": seed}, capture_output=True,
+                                  text=True, check=True, timeout=120).stdout for seed in ("11", "37")]
+        self.assertEqual(results[0], results[1])
+
     def test_the_harness_catches_a_nondeterministic_case(self):
         runs = [run_cases("selftest_unseeded", seed=s, SAND3D_HARNESS_SELFTEST="1")["digests"] for s in "01"]
         self.assertNotEqual(runs[0]["selftest_unseeded"], runs[1]["selftest_unseeded"])

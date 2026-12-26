@@ -1022,7 +1022,7 @@ def _bevel(ob, edges, offset, segments, kind, radius=False, verb=None):
     """Bevel the chosen edges by `offset` along each face; with `radius`, `offset` is a
     fillet radius and each edge is set back r·tan(φ/2) for its own bend φ — a true
     radius on a shallow edge as on a square one (edges are bevelled in groups of
-    equal bend).
+    equal bend, and those that meet though they bend differently in one operation).
 
     Blender's clamp can hold a bevel to nothing for an edge that is in no one's way: where a
     part stands flush with the side of another, the flat seam between them runs on in
@@ -1067,32 +1067,29 @@ def _bevel_once(ob, edges, offset, segments, kind, radius, own=False):
     `_bevel_groups` returns, with the share of their area that all the strips have after that
     of the worst group, and the flaws: (open edges more than there were, slivers).
 
-    A loop whose bend changes along it — the cap of a loft of superellipses — falls in
-    many groups, and bevelled a group at a time its pieces overlap: the solid comes back
-    open, or closed by slivers the export's single precision folds open. Then every
-    chosen edge is also bevelled in one operation, each at its own setback
-    (`_bevel_weighted`), and that is kept if it is cleaner — fewer open edges, or as many
-    and fewer slivers."""
+    Where that leaves the solid open, or closed by slivers the export's single precision
+    folds open, every chosen edge is also bevelled in one operation, and that is kept if it is
+    cleaner — fewer open edges, or as many and fewer slivers."""
     bm = bmesh.new()
     bm.from_mesh(ob.data)
     bm.normal_update()
     chosen = _named_edges(ob, bm, edges) if not callable(edges) else edges(bm)
-    groups, picks = {}, []
+    setbacks = {}
     for e in chosen:
         if radius and len(e.link_faces) == 2:
             bend = e.link_faces[0].normal.angle(e.link_faces[1].normal, math.pi / 2)
-            setback = round(_core.in_mm(offset * math.tan(min(bend, math.radians(179)) / 2)), 6) / _core.MM
+            setbacks[e] = round(_core.in_mm(offset * math.tan(min(bend, math.radians(179)) / 2)), 6) / _core.MM
         else:
-            setback = offset
-        groups.setdefault(setback, []).append(e)
-        picks.append((e.index, setback))
-    before, strips = _flaws(bm), _strips({e: s for s, group in groups.items() for e in group}, segments)
-    made = _bevel_groups(ob, bm, _close_setbacks(groups), segments, kind, own)
+            setbacks[e] = offset
+    before, strips, picks = _flaws(bm), _strips(setbacks, segments), [(e.index, s) for e, s in setbacks.items()]
+    groups, mixed = _apart(setbacks, segments)
+    made = _bevel_groups(ob, bm, groups, mixed, segments, kind, own)
     flaws = _flaws(made[0][0])
-    if flaws[0] > before[0] or flaws[1] > before[1]:
+    if any(groups.values()) and (flaws[0] > before[0] or flaws[1] > before[1]):
         bm = bmesh.new()
         bm.from_mesh(ob.data)
-        again = _bevel_weighted(ob, bm, picks, segments, kind, own)
+        bm.edges.ensure_lookup_table()
+        again = _bevel_groups(ob, bm, {}, {bm.edges[i]: s for i, s in picks}, segments, kind, own)
         left = _flaws(again[0][0])
         if left < flaws:
             made, again, flaws = again, made, left
@@ -1257,7 +1254,7 @@ def _clear(bm, setbacks):
 
     def lengthen(edge, vert):
         """Give `edge`, on the face whose outline runs along it from `vert`, the length it would have in one piece."""
-        if any(straighten(v, edge) for v in edge.verts[:] if not any(e in setbacks for e in v.link_edges)):
+        if any(straighten(v, edge) for v in edge.verts[:] if len({e in setbacks for e in v.link_edges}) == 1):
             return True
         seam = next((loop for loop in edge.link_loops if loop.vert == vert), None)
         return seam is not None and any(level(rim, seam) for rim in (seam.link_loop_prev, seam.link_loop_next)
@@ -1270,6 +1267,9 @@ def _clear(bm, setbacks):
                  for rim, seam in ((near, near.link_loop_prev), (near.link_loop_prev, near)) if ends(rim, seam)]
         return any(level(rim, seam) for rim, seam in pairs if rim.is_valid and seam.is_valid)
 
+    for edge in dict.fromkeys(near for e in setbacks for v in e.verts for near in v.link_edges):
+        if edge.is_valid and edge.calc_length() == 0:   # it has no direction: `_tight` would miss it
+            any(straighten(v, edge) for v in edge.verts[:])
     while True:
         tight = _tight(setbacks)
         held = [(loop.edge, loop.vert) for _, loop in tight]    # a merge makes the face, and its loops, anew
@@ -1293,10 +1293,47 @@ def _strips(setbacks, segments):
     return area
 
 
-def _bevel_groups(ob, bm, groups, segments, kind, own=False):
-    """Bevel each group of edges of `bm` at its setback, the largest first, and weld and
-    name what that made: ((bm, the new faces), the share of their area that the strips of
-    the worst group have, where `_clear` holds it with `own`)."""
+def _apart(setbacks, segments):
+    """{edge: setback} as (the groups to bevel one after the other: {setback: edges}, the
+    edges to bevel in one operation: {edge: setback}).
+
+    A bevel makes every edge anew that ends where it cuts. So where edges that meet have
+    different setbacks — the rims of a hexagonal nut bend by 90°, its upright edges by 60° —
+    the later groups would be gone when their turn comes, and stay sharp: those edges go
+    together. One that bends so little that its strip would be slivers (`SLIVER`) still waits
+    for its turn, and stays sharp beside others."""
+    groups, mixed, slight = {}, set(), segments * _core.mm(SLIVER) / 2
+    for e, setback in setbacks.items():
+        groups.setdefault(setback, []).append(e)
+    groups = _close_setbacks(groups)
+    of = {e: setback for setback, edges in groups.items() for e in edges}
+    for net in _networks(e for e, setback in setbacks.items() if setback > slight):
+        if len({of[e] for e in net}) > 1:
+            mixed.update(net)
+    taken = {v for e in mixed for v in e.verts}
+    return ({setback: [e for e in edges if not any(v in taken for v in e.verts)] for setback, edges in groups.items()},
+            {e: setback for e, setback in setbacks.items() if e in mixed})
+
+
+def _networks(edges):
+    """The edges by the networks they form: two that meet are in one."""
+    left, nets = dict.fromkeys(edges), []
+    while left:
+        net = [left.popitem()[0]]
+        for e in net:       # it grows as it goes
+            for near in [n for v in e.verts for n in v.link_edges]:
+                if near in left:
+                    del left[near]
+                    net.append(near)
+        nets.append(net)
+    return nets
+
+
+def _bevel_groups(ob, bm, groups, mixed, segments, kind, own=False):
+    """Bevel each group of edges of `bm` at its setback, the largest first, then the edges
+    {edge: setback} `mixed` in one operation, and weld and name what that made: ((the bmesh, `bm`
+    or the one in its place, the new faces), the share of their area that the strips of the worst
+    group have, where `_clear` holds it with `own`)."""
     faces, least, room, at = [], 1.0, 1.0, None
     size = _core.in_mm(1.0)   # Blender's bevel has tolerances of its own, in its units: run it in millimetres
     if size != 1.0:
@@ -1314,46 +1351,53 @@ def _bevel_groups(ob, bm, groups, segments, kind, own=False):
         faces += out["faces"]
         if strips > 0:
             least = min(least, sum(f.calc_area() for f in out["faces"]) / strips)
+    setbacks = {e: setback * size for e, setback in mixed.items() if e.is_valid and setback > 0}
+    if setbacks:
+        bm, faces, share, left, held = _bevel_weighted(bm, setbacks, faces, segments, own)
+        least = min(least, share)
+        if left < room:
+            room, at = left, held / size
     if size != 1.0:
         bmesh.ops.scale(bm, vec=(1 / size,) * 3, verts=bm.verts)
-    return _settle_bevel(ob, bm, faces, kind, SLIVER if own else WELD), least, at
+    return _settle_bevel(ob, bm, faces, kind, SLIVER if own or mixed else WELD), least, at
 
 
-def _bevel_weighted(ob, bm, picks, segments, kind, own=False):
-    """Bevel every picked edge [(index, setback)] of `bm` in one operation, each at
-    its own setback, and weld and name what that made: as `_bevel_groups`. Frees `bm`.
+def _bevel_weighted(bm, setbacks, before, segments, own=False):
+    """Bevel the edges {edge: setback} of `bm` in one operation, each at its own setback:
+    (the bmesh in the place of `bm`, which it frees, the faces `before` it and its new ones, the
+    share of their area that its strips have, the room `_clear` left with `own`, where).
 
     `bmesh.ops.bevel` takes one offset; Blender's bevel modifier scales its width by an edge
     weight, so every setback is the largest times its share. Its new faces are told apart by
     the material index it gives them; a solid under construction has none of its own
     (`materials.resolve` sets them at export)."""
-    if not picks or max(s for _, s in picks) <= 0:
-        return _settle_bevel(ob, bm, [], kind), 1.0, None
-    size = _core.in_mm(1.0)
-    top, room, at = max(s for _, s in picks), 1.0, None
-    bm.edges.ensure_lookup_table()
-    setbacks = {bm.edges[i]: s for i, s in picks if s > 0}
-    if own:
-        room, at = _clear(bm, setbacks)
-        bm.edges.index_update()
-        picks = [(e.index, s) for e, s in setbacks.items()]
-    strips = _strips(setbacks, segments)
+    left, at = _clear(bm, setbacks) if own else (1.0, None)
+    strips, room = _strips(setbacks, segments), left
+    if left < 1:        # each network as wide as it has room itself, and all of them as they have beside one another
+        for net in _networks(setbacks):
+            share = min((s for s, _ in _tight({e: setbacks[e] for e in net})), default=1.0)
+            setbacks.update((e, setbacks[e] * share) for e in net)
+        room = min((s for s, _ in _tight(setbacks)), default=1.0)
+    top = max(setbacks.values()) or 1.0     # none has any room: then no edge weighs anything
+    for f in bm.faces:
+        f.material_index = 0
+    for f in before:
+        if f.is_valid:
+            f.material_index = 2
+    bm.edges.index_update()
+    picks = [(e.index, setback) for e, setback in setbacks.items()]
     me = bpy.data.meshes.new("_s3d_bevel")
     bm.to_mesh(me)
     bm.free()
-    if size != 1.0:
-        me.transform(Matrix.Scale(size, 4))
     weight = me.attributes.new("s3d~weight", "FLOAT", "EDGE")
-    for i, s in picks:
-        weight.data[i].value = s / top
-    for p in me.polygons:
-        p.material_index = 0
-    me.materials.append(None)
-    me.materials.append(None)
+    for i, setback in picks:
+        weight.data[i].value = setback / top
+    for _ in range(3):
+        me.materials.append(None)
     temp = bpy.data.objects.new("_s3d_bevel", me)
     mod = temp.modifiers.new("bevel", "BEVEL")
     mod.limit_method, mod.edge_weight, mod.affect = "WEIGHT", "s3d~weight", "EDGES"
-    mod.width, mod.offset_type, mod.segments, mod.profile = top * size * room, "OFFSET", segments, 0.5
+    mod.width, mod.offset_type, mod.segments, mod.profile = top * room, "OFFSET", segments, 0.5
     mod.use_clamp_overlap, mod.loop_slide, mod.material = not own, True, 1
     try:
         result = _core.evaluated_mesh(temp, preserve_all_data_layers=True)
@@ -1362,17 +1406,15 @@ def _bevel_weighted(ob, bm, picks, segments, kind, own=False):
     out = bmesh.new()
     out.from_mesh(result)
     bpy.data.meshes.remove(result)
-    if size != 1.0:
-        bmesh.ops.scale(out, vec=(1 / size,) * 3, verts=out.verts)
     lay = out.edges.layers.float.get("s3d~weight")
     if lay is not None:
         out.edges.layers.float.remove(lay)
     out.faces.ensure_lookup_table()
-    faces = [f for f in out.faces if f.material_index == 1]
-    for f in out.faces:
+    faces = [f for f in out.faces if f.material_index]
+    share = sum(f.calc_area() for f in faces if f.material_index == 1) / strips if strips > 0 else 1.0
+    for f in faces:
         f.material_index = 0
-    least = sum(f.calc_area() for f in faces) / strips if strips > 0 else 1.0
-    return _settle_bevel(ob, out, faces, kind, SLIVER if own else WELD), least, at
+    return out, faces, share, left, at
 
 
 def _settle_bevel(ob, bm, faces, kind, near=WELD):
