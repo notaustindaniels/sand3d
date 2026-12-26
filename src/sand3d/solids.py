@@ -19,7 +19,7 @@ from mathutils import Matrix, Vector, geometry
 
 from . import _core
 from .profile import (EPS, _CROSSING_LIMIT, Loop, Path, Placed, Profile, _as_path, _fit, _large_crossing,
-                      _said, arc, circle, poly, rect, superellipse)
+                      _rounding, _said, arc, circle, poly, rect, superellipse)
 
 
 # ---------------------------------------------------------------- shared pieces
@@ -857,8 +857,8 @@ def wire(name, path, d, closed=None, fillet=0, *, tip="round", rings=0):
     each point its own (0 leaves it), as `poly` takes it. A fillet too large for a side
     is clamped to the largest that fits, with a warning (strict mode: an error). It raises
     where it cannot bend: under `d / 2` (the tube would fold on itself), at a point where
-    the path turns back. A point written twice is one. A stool's leg:
-    `wire("leg", [(0, 0, 0), (0, 0, 650), (-250, 0, 650)], 33, fillet=60)`."""
+    the path turns back. A point written twice is one, also where a curve's `points` give it
+    back. A stool's leg: `wire("leg", [(0, 0, 0), (0, 0, 650), (-250, 0, 650)], 33, fillet=60)`."""
     path = getattr(path, "_mesh_path", path)
     elliptical = (isinstance(d, (tuple, list)) and len(d) == 2
                   and all(isinstance(v, (int, float)) for v in d))
@@ -1196,13 +1196,31 @@ def _faceted_wire_mesh(name, path, law, tip="round", rings=0):
     return _object(b, Matrix.Identity(4), "seam")
 
 
+def _one(p, q, near, bend):
+    """The one point that `p` and `q`, next to each other on a path, are; None where there is a side between them.
+    A step written out is a side, however far from the origin. But a curve's `points`, a frame and a part give numbers
+    back in single precision: each is one that it holds, the one written or the next to it (`==` of two `Vector`s), or,
+    on a curve that was turned, `near` it: a 0 comes back as -2.6e-6. And between two points that `near`, a `bend` asked
+    at one has no room. The numbers written are kept: with the others, a square corner at the next point would be off by
+    a rounding, and its arc might get a segment more."""
+    gap = math.dist(p, q)
+    if gap <= _core.mm(EPS):
+        return p
+    back = [all(x in (y, z) for x, y, z in zip(a, b, Vector(a))) for a, b in ((p, q), (q, p))]
+    if (bend and gap <= near
+            or any(back) and Vector(p) == Vector([x if abs(x - y) <= near else y for x, y in zip(p, q)])):
+        return q if back == [True, False] else p
+    return None
+
+
 def _filleted(points, closed, amount, least=0.0, curve=False):
     """The polyline `points` with each corner turned into an arc of its radius (`amount`: one
     number, or one per point, 0 leaving it), tangent to both sides, in the plane they make.
-    A point written twice is one; a radius under `least` (the wire's own), or a corner where
-    the path turns back, raises; one too large for a side is clamped to the largest that
-    fits, with a warning (strict mode raises). Turns are read in double precision: `Vector`
-    is single, and put a path that doubles back past 180°, which made the setback negative."""
+    A point written twice is one, also where a curve gives it back in single precision (`_one`);
+    a radius under `least` (the wire's own), or a corner where the path turns back, raises;
+    one too large for a side is clamped to the largest that fits, with a warning (strict mode
+    raises). Two arcs that use up a side meet in one point. Turns are read in double precision:
+    `Vector` is single, and put a path that doubles back past 180°, which made the setback negative."""
     p = [tuple(float(c) for c in q) + (0.0,) * (3 - len(q)) for q in points]
     if isinstance(amount, (int, float)):
         radii = [float(amount)] * len(p)
@@ -1211,15 +1229,22 @@ def _filleted(points, closed, amount, least=0.0, curve=False):
         if len(radii) != len(p):
             raise ValueError(f"wire: fillet gives {len(radii)} radii for {len(p)} points — one per point, 0 leaving "
                              f"it, or one number for all of them")
+    off = _rounding(p)
+    near = max(_core.mm(EPS), min(off, _core.mm(0.005)))    # a step of a hundredth of a millimetre stays a side
+
+    def tol(size):                          # how far rounding may put a side of this length, or an arc of this radius
+        return min(off, size / 100)
     pts, rs = [], []
     for q, r in zip(p, radii):              # a point written twice is one: it keeps the larger radius
-        if pts and math.dist(q, pts[-1]) <= _core.mm(EPS):
-            rs[-1] = max(rs[-1], r)
+        one = _one(pts[-1], q, near, r or rs[-1]) if pts else None
+        if one:
+            pts[-1], rs[-1] = one, max(rs[-1], r)
         else:
             pts.append(q)
             rs.append(r)
-    if closed and len(pts) > 1 and math.dist(pts[-1], pts[0]) <= _core.mm(EPS):
-        rs[0] = max(rs[0], rs.pop())
+    one = _one(pts[0], pts[-1], near, rs[-1] or rs[0]) if closed and len(pts) > 1 else None
+    if one:
+        pts[0], rs[0] = one, max(rs[0], rs.pop())
         pts.pop()
     p = [Vector(q) for q in pts]
     m = len(p)
@@ -1254,7 +1279,7 @@ def _filleted(points, closed, amount, least=0.0, curve=False):
         j = (i + 1) % m
         used = corners.get(i, (0,))[0] + corners.get(j, (0,))[0]
         length = math.dist(pts[i], pts[j])
-        if used > length + _core.mm(1e-9):
+        if used > length + tol(length):
             over.append((i, j, used, length))
     if over:
         i, j, used, length = over[0]
@@ -1265,7 +1290,7 @@ def _filleted(points, closed, amount, least=0.0, curve=False):
             raise error
         minimums = {k: min(t, least * math.tan(turn / 2)) for k, (t, _, _, _, turn) in corners.items()}
         for i, j, _, length in over:
-            if minimums.get(i, 0) + minimums.get(j, 0) <= length + _core.mm(1e-9):
+            if minimums.get(i, 0) + minimums.get(j, 0) <= length + tol(length):
                 continue
             k = i if i in corners else j
             other = j if k == i else i
@@ -1281,19 +1306,29 @@ def _filleted(points, closed, amount, least=0.0, curve=False):
         for k, fk in factors.items():
             t, rk, u, v, turn = corners[k]
             corners[k] = (t * fk, rk * fk, u, v, turn)
+    corners = {i: c for i, c in corners.items() if c[1] * c[4] > tol(c[1])}        # an arc that short is one point
+    full = set()                            # the sides that the arcs at their ends use up: those meet in one point
+    for i in range(m if closed else m - 1):
+        cuts = [corners[k][0] for k in (i, (i + 1) % m) if k in corners]
+        length = math.dist(pts[i], pts[(i + 1) % m])
+        if cuts and length - sum(cuts) <= tol(length):
+            full.add(i)
     if curve:
-        return _fillet_path(pts, closed, corners)
+        return _fillet_path(pts, closed, corners, full)
     out = []
     for i in range(m):
         if i not in corners:
-            out.append(p[i])
-            continue
-        t, r, u, v, turn = corners[i]
-        start = p[i] - u * t
-        centre = start + (v - u * u.dot(v)).normalized() * r
-        axis = u.cross(v).normalized()
-        k = _core.segments(r, math.degrees(turn))
-        out += [centre + Matrix.Rotation(turn * j / k, 3, axis) @ (start - centre) for j in range(k + 1)]
+            run = [p[i]]
+        else:
+            t, r, u, v, turn = corners[i]
+            start = p[i] - u * t
+            centre = start + (v - u * u.dot(v)).normalized() * r
+            axis = u.cross(v).normalized()
+            k = _core.segments(r, math.degrees(turn))
+            run = [centre + Matrix.Rotation(turn * j / k, 3, axis) @ (start - centre) for j in range(k + 1)]
+        out += run[1:] if i - 1 in full else run
+    if m - 1 in full:
+        out.pop()
     kept = [out[0]]
     for q in out[1:]:
         if (q - kept[-1]).length > _core.mm(EPS):
@@ -1303,12 +1338,13 @@ def _filleted(points, closed, amount, least=0.0, curve=False):
     return [tuple(q) for q in kept]
 
 
-def _fillet_path(points, closed, corners):
+def _fillet_path(points, closed, corners, full):
     """Exact line/circle spans for law wires, with physical arc-length samples.
 
     Re-fitting the sampled arcs changes their curvature and makes a tube's
     admissible diameter depend on where the law adds rings. Keep the analytic
     centre line instead, and carry its distances through to section sizing.
+    No straight span is left of a side in `full`.
     """
     def unit(v):
         length = math.hypot(*v)
@@ -1332,10 +1368,11 @@ def _fillet_path(points, closed, corners):
     initial = current
     spans, lengths, spots = [], [0.0], [0.0]
 
-    def line_to(end):
+    def line_to(end, side):
         nonlocal current
         length = math.dist(current, end)
-        if length > _core.mm(EPS):
+        seen = (Vector(end) - Vector(current)).length           # the mesh is in single precision
+        if min(length, seen) > _core.mm(EPS) and side not in full:
             spans.append(("line", current, end))
             lengths.append(lengths[-1] + length)
             spots.append(lengths[-1])
@@ -1358,7 +1395,7 @@ def _fillet_path(points, closed, corners):
     for i in range(len(points)):
         if i in arcs:
             start, centre, radial, axis, radius, turn = arcs[i]
-            line_to(start)
+            line_to(start, i - 1)
             span = ("arc", centre, radial, axis, radius, turn)
             spans.append(span)
             before = lengths[-1]
@@ -1369,9 +1406,9 @@ def _fillet_path(points, closed, corners):
             # The outgoing straight line meets the same circle endpoint.
             current = tuple(evaluate(span, radius * turn)[0])
         elif i or not closed:
-            line_to(points[i])
+            line_to(points[i], i - 1)
     if closed:
-        line_to(initial)
+        line_to(initial, len(points) - 1)
     if not spans:
         return Path([initial], closed=closed)
 

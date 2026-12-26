@@ -7,6 +7,7 @@ import bmesh
 
 import sand3d as s3d
 from sand3d.edit import strict
+from sand3d.solids import _filleted
 
 
 def closed_volume(ob):
@@ -154,6 +155,141 @@ class Solids(unittest.TestCase):
         s3d.empty_scene()
         self.assertEqual(mesh(s3d.wire("a", [(0, 0, 0), (0, 0, 100), (0, 0, 100), (100, 0, 100)], 10,
                                        fillet=[0, 20, 0, 0])), once)
+
+    def test_a_wire_goes_on_along_the_points_of_a_curve(self):
+        """They come back in single precision: 57.4 as 57.40000153. The wire took that for a side 1.5e-6 mm long, with
+        no room for a fillet, and raised. At 57.375, a number that single precision holds, it was built."""
+        def path(x):
+            curve = s3d.spline([(x, 50, 0), (x - 1, 60, 0), (x - 5, 70, 0)], tangents=((0, 1, 0), None))
+            return [(x, 0, 0), (x, 50, 0), *curve.points]
+        def loop(x, first=0):
+            turn = s3d.spline([(x, 50, 0), (x - 20, 70, 0)], tangents=((0, 1, 0), (-1, 0, 0)))
+            pts = [(x, 50, 0), *turn.points, (0, 70, 0), (0, 0, 0), (x, 0, 0)]
+            return pts[first:] + pts[:first]
+        law = [(0, 4), (1, 3)]
+        for form, d, kw in ((path, 4, {}), (path, (4, 3), {}), (path, law, {}), (path, 4, dict(rings=[0.3, 0.8])),
+                            (lambda x: [*path(x)[::-1], (x - 60, 0, 0)], 4, {}),        # then a square corner
+                            (loop, 4, dict(closed=True)), (loop, (4, 3), dict(closed=True)),
+                            (lambda x: loop(x, 1), 4, dict(closed=True))):              # the point closes the path
+            count = set()
+            for x in (57.375, 57.4, 60.1):               # the same number, one rounded up, one rounded down
+                s3d.empty_scene()
+                ob = s3d.wire("w", form(x), d, fillet=5, **kw)
+                self.assertTrue(closed_volume(ob)[0])
+                count.add(len(ob.data.vertices))
+            if d is not law and "rings" not in kw:       # those two add rings as the curve's rounded points turn
+                self.assertEqual(len(count), 1, (d, kw, count))
+
+    def test_a_point_that_a_curve_gives_back_is_the_one_written(self):
+        """The line is the same with that point or without it, straight on or round a bend. A curve that is moved is
+        rounded again, and one that is turned has a 0 at -2.6e-6; a frame and a part round a point too."""
+        def same(name, pts, once, amount=5):
+            for curve in (False, True):                          # True: the exact line of a law, or of an ellipse
+                line, expected = (_filleted(q, False, amount and [amount] * len(q), least=2, curve=curve)
+                                  for q in (pts, once))
+                self.assertEqual(len(line), len(expected), (name, curve))
+                self.assertLess(max(map(math.dist, line, expected)), 1e-3 + 1e-6 * abs(pts[0][0]), (name, curve))
+        for x in (57.375, 57.4, 457.4, 10057.4):
+            p, end = (x, 50, 0), (x - 5, 70, 0)
+            on = s3d.spline([p, (x - 1, 60, 0), end], tangents=((0, 1, 0), None)).points
+            to = s3d.spline([(x + 5, 30, 0), (x + 1, 40, 0), p], tangents=(None, (0, 1, 0))).points
+            for lean in (0, 9):                                  # 9 aside in 50: a bend of 10 degrees
+                foot, up = (x - lean, 0, 0), (x - lean, 100, 0)
+                same(("a curve after a point", x, lean), [foot, p, *on], [foot, *on])
+                same(("a curve before a point", x, lean), [*to, p, up], [*to, up])
+                bend = _filleted([foot, p, *on], False, 5, least=2)
+                self.assertGreater(min(math.dist(p, q) for q in bend) + (lean == 0), 0.015)     # it is rounded
+            same(("a curve after a curve", x), [*to, *on], [*to, *on[1:]])
+            same(("and the point between them", x), [*to, p, *on], [*to, *on[1:]])
+            same(("with nothing to round", x), [(x, 0, 0), p, *on], [(x, 0, 0), *on], amount=0.0)
+        neck = s3d.spline([(0, 0), (5, 40.2), (30.3, 60.7)])
+        for x, y, z in ((57.375, 0, 100), (57.4, 0, 100.1), (357.4, 12.3, 160.7), (98765.4, 4938.2, 21.3)):
+            foot, p, end, far = (x, y, 0), (x, y, z), (x + 30.3, y, z + 60.7), (x + 80, y, z + 60.7)
+            flat = s3d.spline([(x, z), (x + 5, z + 40.2), (x + 30.3, z + 60.7)]).points
+            block = s3d.at(s3d.box("block", 20.6, 30.2, 9), x=x - 10.3, y=y - 15.1, z=z - 9)
+            for name, on, amounts in (
+                    ("turned", s3d.at(neck, x=x, y=y, z=z, rx=90).points, (5, 0.0)),
+                    ("turned, then moved", s3d.transform(s3d.at(neck, rx=90, z=z), x=x, y=y).points, (5, 0.0)),
+                    ("stood up point by point", [(u, y, v) for u, v, _ in flat], (5, 0.0)),
+                    ("moved point by point", [(u + x, y, v + z) for u, v, _ in neck.points], (5,))):
+                for q in (p, s3d.Frame(p).origin, s3d.bbox(block, "+X+Y+Z").origin):
+                    for amount in amounts:
+                        same((name, x, q, amount), [foot, q, *on, end, far], [foot, *on, far], amount)
+            s3d.empty_scene()
+
+    def test_a_wire_keeps_the_steps_written(self):
+        """Far from the origin too, where a curve's points are rounded by more than their length."""
+        self.addCleanup(s3d.units, "mm")
+        self.addCleanup(s3d.empty_scene)
+        steps = [(0, 0, 0), (0, 0, 3), (0.1, 0, 3), (0.1, 0.1, 3), (0.1, 0.1, 3.1), (0.1, 5, 3.1), (4, 5, 3.1)]
+        def kept(scale, e, n):
+            pts = [(round(x * scale + e, 4), round(y * scale + n, 4), round(z * scale, 4)) for x, y, z in steps]
+            self.assertEqual(len(_filleted(pts, False, 0.0)), len(steps), (scale, e, n))
+            bend = len(_filleted(pts[-3:], False, scale)) - 3
+            self.assertEqual(len(_filleted(pts, False, [0, 0, 0, 0, 0, scale, 0])), len(steps) + bend, (scale, e, n))
+        for far in (57.4, 1e5, 99999.9):                         # steps of 0.1, and of 0.02, at 100 m
+            kept(1, far, 0)
+            kept(0.2, far, 0)
+        s3d.empty_scene()
+        s3d.units("m")
+        for scale, e, n in ((1, 530123, 180456), (1, 530123.4, 180456.7), (0.5, 530123.4, 180456.7)):
+            kept(scale, e, n)                                    # steps of 0.1, and of 0.05, on a national grid
+        s3d.empty_scene()
+        s3d.units("mm")
+        hook = s3d.at(s3d.spline([(0, 0), (0.4, 0.3), (0.2, 0.9)]), x=1e5).points      # a curve's own, 0.03 at 100 m
+        self.assertEqual(len(_filleted([(1e5 - 9, 0, 0), *hook, (1e5 - 9, 0.9, 0)], False, 0.0)), len(hook) + 2)
+
+    def test_a_step_too_short_for_single_precision_is_none(self):
+        """0.002 mm at 100 m. The wire with a law kept a side with no length there and was refused, and the elliptical
+        one had faces with no area; the plain one was right."""
+        x, y = 1e5 + 0.1, 1e5 + 0.102
+        for d in (4, (4, 3), [(0, 4), (1, 3)]):
+            count = []
+            for step in ([(x, 50, 0)], [(x, 50, 0), (y, 50, 0)]):
+                s3d.empty_scene()
+                pts = [(x, 0, 0), *step, (step[-1][0], 100, 0), (1e5 + 40, 100, 0)]
+                ob = s3d.wire("w", pts, d, fillet=[9 * (q[1] == 100 and q[0] == step[-1][0]) for q in pts])
+                self.assertGreater(min(f.area for f in ob.data.polygons), 1e-6)
+                count.append(len(ob.data.vertices))
+            self.assertEqual(*count, d)
+
+    def test_arcs_that_use_up_a_side_meet_in_one_point(self):
+        """They ended a rounding apart, 1.9e-6 mm in a hoop of 40 with fillet 20. The rings at two such points leaned
+        any way, through the rings beside them: 174 pairs of triangles crossed. Read off frames, a side may also be
+        short of its arcs by a rounding: that raised in strict mode."""
+        from mathutils.bvhtree import BVHTree
+        def crossings(ob):
+            bm = bmesh.new()
+            bm.from_mesh(ob.data)
+            bmesh.ops.triangulate(bm, faces=list(bm.faces))
+            tris = [tuple(v.index for v in f.verts) for f in bm.faces]
+            tree = BVHTree.FromPolygons([v.co for v in bm.verts], tris, all_triangles=True)
+            bm.free()
+            return sum(i < j and not set(tris[i]) & set(tris[j]) for i, j in tree.overlap(tree))
+        def hoop(x, w):
+            return [(x, 0, 0), (x + w, 0, 0), (x + w, w, 0), (x, w, 0)]
+        for x in (0, 0.4, 57.4, 457.4, 10057.4):
+            for w in (40, 40.2, 40.5):
+                for closed, pts in ((True, hoop(x, w)), (False, [(x, -90, 0), *hoop(x, w)[:2], (x + w, -90, 0)]),
+                                    (False, [(x, -90, 0), (x, 0, 0), (x + w / 2, 0, 0)])):     # up to the wire's end
+                    for q in (pts, [s3d.Frame(o).origin for o in pts]):
+                        for curve in (False, True):
+                            with strict():
+                                line = [tuple(o) for o in _filleted(q, closed, w / 2, curve=curve)]
+                            self.assertGreater(min(map(math.dist, line, line[1:] + line[:1])), 1, (x, w, pts, curve))
+        for x, w in ((0, 40), (457.4, 40.5)):
+            ob = s3d.wire("hoop", hoop(x, w), 10, closed=True, fillet=w / 2)
+            self.assertTrue(closed_volume(ob)[0])
+            self.assertEqual(crossings(ob), 0)
+
+    def test_a_bend_as_short_as_its_rounding_is_one_point(self):
+        """Its arc ended where it began, to a rounding. A curve is nearly straight somewhere, and there the two rings
+        leaned by up to 43 degrees."""
+        for x, off, points in ((57.4, 1e-4, 3), (457.4, 1e-4, 3), (457.4, 0.1, 4), (57.4, 0.1, 4)):
+            line = _filleted([(x, 0, 0), (x, 50, 0), (x + off, 100, 0)], False, 5)
+            self.assertEqual(len(line), points, (x, off))
+        with self.assertRaisesRegex(ValueError, "wire: fillet -5 at"):
+            _filleted([(57.4, 0, 0), (57.4, 50, 0), (57.4001, 100, 0)], False, -5)
 
     def test_body_is_the_solid_its_views_draw(self):
         """A plan width, a side's top and bottom lines, superellipse sections along Y."""

@@ -13,6 +13,7 @@ from unittest import mock
 import sand3d as s3d
 from mathutils import Matrix
 from sand3d.edit import ClampedRadius, strict
+from sand3d.solids import _filleted
 from test_solids import closed_volume
 
 LEG = [(0, 0, 0), (0, 0, 650), (-30, 0, 650)]
@@ -80,6 +81,15 @@ class Clamped(unittest.TestCase):
         self.assertIn("clamped to 8", str(caught.warning))
         self.assertEqual(mesh(ob), mesh(s3d.wire("fits", pts, 4, fillet=[0, 8, 2, 0])))
         self.assertTrue(closed_volume(ob)[0])
+
+    def test_wire_preserves_it_on_a_side_read_off_frames(self):
+        """A side with room for two such bends came back shorter by a rounding, and the wire was refused at some places
+        and clamped at others."""
+        for x in range(0, 600, 7):
+            pts = [s3d.Frame((x + dx, y, 0)).origin for dx, y in ((0.4, 0), (0.4, 90), (10.6, 90), (10.6, 0))]
+            with self.assertWarnsRegex(ClampedRadius, r"^wire: fillet=7 too large .*; clamped to 5\.1$"):
+                line = _filleted(pts, False, 7, least=5.1)
+            self.assertAlmostEqual(max(q[1] for q in line), 90, delta=1e-3)
 
     def test_wire_reuses_length_freed_by_a_shorter_side(self):
         pts = [(0, 0), (0, 2), (10, 2), (10, 22)]
