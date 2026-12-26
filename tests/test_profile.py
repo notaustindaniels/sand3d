@@ -1,5 +1,6 @@
 """Profiles: areas, loops and corners, against what geometry says they must be."""
 import math
+import pickle
 import unittest
 
 import sand3d as s3d
@@ -67,6 +68,8 @@ class Profiles(unittest.TestCase):
             p = s3d.poly([(0, 0), (20, 0), run, (0, 20)])
             self.assertArea(p, expected)
             self.assertEqual(corners(p), 2, "the arc meets its lines tangent: only (0, 0) and (0, 20) are corners")
+        for circle in (s3d.arc(r=20), s3d.at(s3d.arc(r=20), x=57.4, y=50)):
+            self.assertEqual(corners(s3d.poly([circle])), 0, "a full circle has no ends")
 
     def test_fillet_and_chamfer_corners(self):
         ell = [(0, 0), (30, 0), (30, 10), (10, 10), (10, 30), (0, 30)]
@@ -94,10 +97,10 @@ class Profiles(unittest.TestCase):
 
     def test_spline_leaves_and_reaches_along_its_tangents(self):
         pts = [(0, 0), (20, 10), (40, 0)]
-        for t0, t1 in (((1, 0), (1, 0)), ((0, 1), (1, -1)), ((3, 1), (0, -2))):
-            # Sampled finely, the first and last pieces are the tangent itself.
+        for t0, t1 in (((1, 0), (1, 0)), ((0, 1), (1, -1)), ((3, 1), (0, -2)), (None, None)):
+            # Sampled finely, the first and last pieces are the tangent itself; the chord there, if none is given.
             p = _centripetal(pts, False, steps=1000, tangents=(t0, t1))
-            for (a, b), t in (((p[0], p[1]), t0), ((p[-2], p[-1]), t1)):
+            for (a, b), t in (((p[0], p[1]), t0 or (20, 10)), ((p[-2], p[-1]), t1 or (20, -10))):
                 d = Vector((b[0] - a[0], b[1] - a[1])).normalized()
                 self.assertGreater(d.dot(Vector(t).normalized()), 0.9999, (t0, t1))
         # Through the same points whatever the tangents, and the default is untouched.
@@ -320,12 +323,16 @@ class Profiles(unittest.TestCase):
             house = s3d.poly([(e, n), (e + 12, n), (e + 12, n + 3), bay,
                               (e + 12, n + 7), (e + 12, n + 10), (e, n + 10)])
             self.assertEqual((corners(house), len(house.loops[0].pts)), (turns, len(bay.points) + 6))
+        ramp = s3d.poly([(e - 5, n - 0.2), (e, n), s3d.arc((e, n + 40), 40, -90, 0), (e - 60, n + 40)])
+        self.assertEqual(corners(ramp), 4, "a side between two points is as written: it turns by 2.3 degrees")
         slot = s3d.poly([(1e6, 0), s3d.arc((1e6 + 40, 0.2), 0.2, -90, 90), (1e6, 0.4)])
         self.assertArea(slot, 40 * 0.4 + math.pi * 0.02, rel=1e-3)
         self.assertEqual(corners(s3d.rect(1e5, 0.04)), 4)
         for x in (e, e + 0.1, e + 0.2, e + 0.3):   # points of one arc that single precision does not tell apart
-            peg = s3d.poly([(x, n), s3d.arc((x + 3, n + 0.1), 0.1, -90, 90), (x, n + 0.2)])
-            self.assertEqual(corners(peg), 2)
+            for tip in (s3d.arc((x + 3, n + 0.1), 0.1, -90, 90),
+                        s3d.at(s3d.arc((0, 0.1), 0.1, -90, 90), x=x + 3, y=n)):
+                self.assertEqual(corners(s3d.poly([(x, n), tip, (x, n + 0.2)])), 2)
+            self.assertEqual((tip[0], tip[-1]), (tip[1], tip[-2]))
         hook = s3d.spline([(0, 0), (0.4, 0.3), (0.2, 0.9)])       # its steps are finer than a frame is held at 1e5
         for far in (s3d.at(hook, x=1e5), s3d.transform(hook, x=1e5)):
             sill = s3d.poly([(1e5 - 9, 0), far, (1e5 + 0.2, 0.9), (1e5 + 0.15, 0.9), (1e5 - 9, 0.9)])
@@ -334,9 +341,8 @@ class Profiles(unittest.TestCase):
         self.assertEqual(len(s3d.spline(ring, closed=True).loops[0].pts), len(_centripetal(ring, True)))
 
     def test_a_slight_turn_after_a_curve_is_a_corner(self):
-        """Five degrees after a side drawn from a written point, or after an arc, whatever curve ends there; a
-        curve that leans off a line or an arc by ten. After a curve whose end is left out it takes twelve, as
-        before: a corner more would change how a loft through such outlines pairs the corners of its sections."""
+        """Five degrees after a side, whatever curve it starts from and whether the point there is written or not, or
+        after an arc; a curve that leans off a line or an arc by ten."""
         def off(q, d, a):
             return q[0] + d * math.cos(math.radians(a)), q[1] + d * math.sin(math.radians(a))
         for x, y in JOINTS:
@@ -349,7 +355,7 @@ class Profiles(unittest.TestCase):
             for name, q, pts, turns in (("two lines", turn, low + [p, turn, last, top], 1),
                                         ("a line, an arc", turn, low + [p, turn, bent, top], 1),
                                         ("an arc in one piece, a line", end, low + [short, off(end, 20, 100), top], 1),
-                                        ("two lines, the curve's end left out", turn, low + [turn, last, top], 0)):
+                                        ("two lines, the curve's end left out", turn, low + [turn, last, top], 1)):
                 self.assertEqual(joint(s3d.poly(pts), q), (1, turns), f"{name} at {q}")
                 self.assertEqual(corners(s3d.stroke(pts[2:-1], 4)), 4 + 2 * turns, f"{name}: the ends, and both sides")
             for kind, size in (("fillet", 200), ("chamfer", 5)):
@@ -362,6 +368,89 @@ class Profiles(unittest.TestCase):
                 for pts in (before + [leaning, (0, y + 20)], [leaning, (0, y + 20)] + before):
                     self.assertEqual(joint(s3d.poly(pts), p), (1, 1), "a leaning curve, in the middle or first")
                 self.assertEqual(corners(s3d.stroke(before + [leaning], 4)), 4 + 2 * turns, "a leaning curve")
+
+    def test_a_curve_that_bends_fast_makes_no_corner_at_its_ends(self):
+        """Its first and last steps lean 16 degrees off the tangents it was given, which are its own directions there:
+        a stroke ends square to them, and a tangent arc goes on along them."""
+        def bay():
+            return s3d.spline([(30, 0), (35, 10), (30, 20)], tangents=((1, 0), (-1, 0)))
+        with s3d.facets(8):
+            coarse = bay()
+        for run in (bay(), coarse):
+            for pts in ([(0, 0), (30, 0), run, (30, 20), (0, 20)], [(0, 0), run, (0, 20)]):
+                outline = s3d.poly(pts)
+                self.assertEqual((joint(outline, (30, 0)), joint(outline, (30, 20))), ((1, 0), (1, 0)))
+                self.assertEqual((corners(outline), corners(s3d.stroke(pts, 1))), (2, 4))
+            for y in (0, 20):
+                self.assertEqual([joint(s3d.stroke(run, 2), (30, y + side)) for side in (-1, 1)], [(1, 1), (1, 1)])
+            going_on = s3d.poly([(0, 0), run, s3d.tangent_arc((30, 40)), (0, 40)])
+            self.assertAlmostEqual(min(x for x, _ in going_on.loops[0].pts if x), 20, delta=0.05)  # a half circle
+
+    def test_a_line_meets_a_curve_in_a_corner_from_one_degree(self):
+        """An arc leaves along its own tangent, a spline along the one it was given or else its chord. So at either end,
+        the point there written or not, and wherever a move has put the curve."""
+        def drawn(kind, back, x=0, y=0, a=0):
+            """A curve that leaves (x, y) at `a` degrees and bends left, or the same one drawn `back` to there."""
+            c, s = math.cos(math.radians(a)), math.sin(math.radians(a))
+            if kind == "an arc":
+                return s3d.arc((x - 20 * s, y + 20 * c), 20, *((a - 30, a - 90) if back else (a - 90, a - 30)))
+            given = kind == "a tangent given"
+            shape = (0, 0), (10, 18) if given else (24, 0), (28, 48)
+            pts = [(x + c * u - s * v, y + s * u + c * v) for u, v in shape]
+            if back:
+                return s3d.spline(pts[::-1], tangents=(None, (-c, -s) if given else None))
+            return s3d.spline(pts, tangents=((c, s) if given else None, None))
+        for x, y in (JOINTS[1], (530123.4, 180456.7)):           # the second as metres on a national grid
+            for a, n in ((0, 0), (0.5, 0), (5, 1), (-11, 1)):
+                up = -math.sin(math.radians(a)), math.cos(math.radians(a)), 0
+                for run in [(kind, back) for kind in ("a tangent given", "none", "an arc") for back in (False, True)]:
+                    way = -1 if run[1] else 1
+                    upright, below = s3d.transform(drawn(*run, a=a), rx=90), drawn(*run, x, -y, -a)
+                    for how, curve, side in (("as drawn", drawn(*run, x, y, a), 1),
+                                             ("moved", s3d.at(drawn(*run), x=x, y=y, rz=a), 1),
+                                             ("on a frame", s3d.at(drawn(*run), on=s3d.Frame((x, y, 0), up=up)), 1),
+                                             ("laid down", s3d.transform(upright, x=x, y=y, rx=-90), 1),
+                                             ("mirrored", s3d.transform(below, mirror="y"), -1),
+                                             ("turned over", s3d.at(below, rx=180), -1)):
+                        for beside in ([], [(x, y)]):
+                            pts, said = [(x - 5, y), *beside, curve], (x, a, run, how, beside)
+                            outline = s3d.poly([(x - 60, y + 30 * side), *pts][::way])
+                            self.assertEqual(corners(outline), 3 + n, said)
+                            if how == "as drawn":
+                                self.assertEqual(corners(s3d.stroke(pts[::way], 2)), 4 + 2 * n, said)
+
+    def test_a_curve_changed_by_the_program_is_read_off_its_chords(self):
+        """A program may turn `points` round, cut them or write into them. What the curve knows of an end holds while
+        that is where it was drawn, to a rounding. Else its chord tells, and leans off it by up to twelve degrees."""
+        def bay(x=30, y=0):
+            return s3d.spline([(x, y), (x + 5, y + 10), (x, y + 20)], tangents=((1, 0), (0, 1)))
+        def meets(run, end, a, beside):
+            """The joint with a side that comes to the start of `run` at `a` degrees, or leaves its `end` so."""
+            (x, y), middle = run[-end][:2], run[len(run) // 2]
+            u, v = 30 * math.cos(math.radians(a)), 30 * math.sin(math.radians(a))
+            pts = [run, *[(x, y)] * beside, (x + u, y + v)] if end else [(x - u, y - v), *[(x, y)] * beside, run]
+            return joint(s3d.poly([*pts, (middle[0] - 90, middle[1])]), (x, y))
+        turned, begun, ended, pulled, bent, mended = bay(), bay(), bay(), bay(), bay(), bay(57.4, 50)
+        turned.points.reverse()
+        del begun.points[:6], ended.points[-6:]
+        pulled.points[0], bent.points[1], mended.points[0] = (29, -2), (31, 2), (57.4, 50)
+        twice = s3d.spline([(30, 0), (30, 0), (35, 10), (30, 20)])
+        for name, run, end in (("points alone", Path(bay().points), 0), ("points alone", Path(bay().points), 1),
+                               ("turned round", turned, 0), ("turned round", turned, 1), ("begun late", begun, 0),
+                               ("ended early", ended, 1), ("its start moved", pulled, 0),
+                               ("its second point moved", bent, 0), ("its first point given twice", twice, 0)):
+            (x, y), *others = [q[:2] for q in (run.points[::-1] if end else run.points)]
+            u, v = next(q for q in others if math.dist(q, (x, y)) > 1e-3)
+            chord = math.degrees(math.atan2(v - y, u - x)) + 180 * end
+            for beside in (0, 1):
+                self.assertEqual([meets(run, end, chord + a, beside) for a in (-8, 0, 8)], [(1, 0)] * 3, (name, end))
+                self.assertEqual([meets(run, end, chord + a, beside) for a in (-20, 20)], [(1, 1)] * 2, (name, end))
+        for name, run, end in (("as drawn", bay(), 0), ("as drawn", bay(), 1), ("its start written in", mended, 0),
+                               ("begun late", begun, 1), ("ended early", ended, 0),
+                               ("a copy", pickle.loads(pickle.dumps(bay())), 0)):
+            for beside in (0, 1):
+                self.assertEqual([meets(run, end, 90 * end + a, beside) for a in (-5, 0, 5)], [(1, 1), (1, 0), (1, 1)],
+                                 (name, end))
 
     def test_a_tangent_arc_ends_in_the_point_it_goes_to(self):
         """It landed a rounding or more of its own size off it: up to 4e-6 mm here, 4e-4 where it hardly bends."""

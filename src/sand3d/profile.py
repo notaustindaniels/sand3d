@@ -120,6 +120,8 @@ class Arc(Path):
         closed = abs(abs(end - start) - 360) < 1e-9
         super().__init__(pts[:-1] if closed else pts, closed=closed)
         self.radii, self.angles, self.n = (rx, ry), (start, end), n
+        if not closed:                        # a full circle has no ends
+            _aim(self, self.tangent(0), self.tangent(n))
 
     def tangent(self, i):
         """Direction of travel at the i-th point."""
@@ -199,8 +201,26 @@ def _rounding(pts):
 
 
 def _off(path):
-    """How far off the program's numbers the points of a curve may be: as drawn, or after its moves."""
-    return getattr(path, "_s3d_off", 0.0) or _rounding(path.points)
+    """How far off the program's numbers the points of a curve may be: as drawn, or after its moves. An arc's centre
+    may be read off something, and lie much farther out than its points."""
+    return getattr(path, "_s3d_off", 0.0) or _rounding((*path.points, getattr(path, "radii", ())))
+
+
+def _aim(path, leaves, reaches):
+    """Have `path` know the directions in which it leaves its first point and reaches its last, None for one it has
+    not, and the two points each was drawn through: see `_ends`."""
+    path._s3d_ends = [(step, None if d is None else (*d, 0.0)[:3])
+                      for step, d in ((path.points[:2], leaves), (path.points[-2:], reaches))]
+
+
+def _ends(path):
+    """The exact directions in which a curve leaves its first point and reaches its last, None where not known.
+    A program may turn `path.points` round, cut them or write into them: a direction holds while the two points at
+    its end are where they were drawn."""
+    off, steps = _off(path), (path.points[:2], path.points[-2:])
+    return [Vector(d) if d is not None and len(step) == len(drawn)
+            and all(math.dist((*p, 0.0)[:3], q) <= off for p, q in zip(step, drawn)) else None
+            for step, (drawn, d) in zip(steps, getattr(path, "_s3d_ends", (((), None),) * 2))]
 
 
 def _flat_point(q, verb, lift, off=0.0):
@@ -555,9 +575,21 @@ def spline(pts, closed=False, tangents=None, loop=False):
     if closed:
         return _single([p[:2] for p in dense], [False] * len(dense))
     path = Path(dense)
+    _aim(path, _direction(start, pts[0], pts[1]), _direction(end, pts[-2], pts[-1]))
     if _core.FACETS is not None:
         _spline_curve(path, record)
     return path
+
+
+def _direction(tangent, a, b):
+    """The direction of an open spline at an end: the `tangent` given there, else that of its chord from `a` to `b`,
+    which it follows (`_phantom`). None where the two are one point: it leaves that in a direction of its own."""
+    if tangent is None:
+        a, b = ((*p, 0.0)[:3] for p in (a, b))
+        if math.dist(a, b) < max(_core.mm(EPS), _rounding((a, b))):
+            return None
+        tangent = [q - p for p, q in zip(a, b)]
+    return Vector((*map(float, tangent), 0.0)[:3]).normalized()
 
 
 def _phantom(end, inner, tangent):
@@ -696,13 +728,13 @@ class _Node:
 
     __slots__ = ("x", "y", "src", "tin", "tout", "line_out", "inner", "exact", "leaves", "off")
 
-    def __init__(self, x, y, src=None, tin=None, tout=None, inner=False, exact=True, off=0.0):
+    def __init__(self, x, y, src=None, tin=None, tout=None, inner=False, exact=True, leaves=True, off=0.0):
         self.x, self.y, self.src = x, y, src
         self.tin, self.tout = tin, tout       # exact tangents where a curve meets the point
         self.line_out = False                 # the piece to the next point is a drawn straight line
         self.inner = inner                    # inside a curved run: never a corner
-        self.exact = exact                    # tangents exact (arcs) or read off chords (splines)
-        self.leaves = exact                   # the same of what leaves it: a line may leave a spline's end
+        self.exact = exact                    # its way in is known: a line, a tangent; not a curve's last chord
+        self.leaves = leaves                  # the same of its way out: a line may leave a curve's end
         self.off = off                        # an end of a run: how far off the program's numbers it may be
 
     def meets(self, other, run=False):
@@ -719,6 +751,23 @@ class _Node:
             self.x, self.y, self.src = other.x, other.y, other.src
 
 
+def _corner(prev, node, nxt):
+    """Whether an outline has a corner at `node`, between `prev` and `nxt`: whether it turns there by more than 1
+    degree, and by more than its two directions may be off, 12 at most. A side is off by the rounding of its ends,
+    where a curve has them; a curve whose direction is not known is read off its chord, which leans off it."""
+    if node.inner:
+        return False
+    ways, limit = [], 1.0 if node.exact and node.leaves else 12.0
+    for way, a, b in ((node.tin, prev, node), (node.tout, node, nxt)):
+        if way is None:
+            way = Vector((b.x - a.x, b.y - a.y))
+            limit += math.degrees(math.atan2(sum(n.off for n in (a, b) if n.src is None), way.length))
+        if way.length == 0:
+            return False
+        ways.append(way.normalized())
+    return ways[0].dot(ways[1]) < math.cos(math.radians(min(limit, 12.0)))
+
+
 def _outline(pts, verb, lift):
     """The points of an outline drawn through `pts` — (x, y) points, `arc(...)`,
     `tangent_arc(to)` and open `spline(...)` runs — as `_Node`s, first to last, not closed:
@@ -727,8 +776,12 @@ def _outline(pts, verb, lift):
 
     def add(node, line_in):
         if nodes and nodes[-1].meets(node, run=not line_in):
-            nodes[-1].join(node)
-            nodes[-1].tout, nodes[-1].leaves = node.tout, node.leaves
+            last = nodes[-1]                  # a run's first or last two may be one point, in single precision
+            if last.inner:
+                last.tin, last.exact = node.tin, node.exact
+            if not node.inner:
+                last.tout, last.leaves = node.tout, node.leaves
+            last.join(node)
             return
         if nodes:
             nodes[-1].line_out = line_in
@@ -777,20 +830,15 @@ def _outline(pts, verb, lift):
                 continue
             r = chord.length_squared / denom
             circular(tuple(start + n * r), tuple(start), item.to, r > 0)
-        elif isinstance(item, Arc):
-            run = [q[:2] for q in item.points]
-            off = _rounding((*item.points, item.radii))         # its centre may be read off something
-            add(_Node(*run[0], tout=item.tangent(0), off=off), True)
-            for i, q in enumerate(run[1:], 1):
-                last = i == len(run) - 1
-                add(_Node(*q, tin=item.tangent(i) if last else None, inner=not last, off=off if last else 0.0), False)
         elif isinstance(item, Path):
             run = [q[:2] for q in item.points]
             off = _off(item)
-            add(_Node(*run[0], exact=False, off=off), True)
-            for i, q in enumerate(run[1:], 1):
-                last = i == len(run) - 1
-                add(_Node(*q, inner=not last, exact=False, off=off if last else 0.0), False)
+            tout, tin = (None if d is None else d.xy for d in _ends(item))
+            add(_Node(*run[0], tout=tout, leaves=tout is not None, off=off), True)
+            for q in run[1:-1]:
+                add(_Node(*q, inner=True, exact=False, leaves=False), False)
+            if len(run) > 1:
+                add(_Node(*run[-1], tin=tin, exact=tin is not None, off=off), False)
         else:
             add(_Node(float(item[0]), float(item[1]), src=k), True)
     return nodes
@@ -818,18 +866,7 @@ def _poly(pts, fillet, chamfer, said):
         nodes[-1].line_out = nodes[-1].line_out
     else:
         nodes[-1].line_out = True
-    m = len(nodes)
-    sharp = []
-    for i, node in enumerate(nodes):
-        prev, nxt = nodes[i - 1], nodes[(i + 1) % m]
-        tin = node.tin if node.tin is not None else Vector((node.x - prev.x, node.y - prev.y))
-        tout = node.tout if node.tout is not None else Vector((nxt.x - node.x, nxt.y - node.y))
-        if node.inner or tin.length == 0 or tout.length == 0:
-            sharp.append(False)
-            continue
-        # a line from a curve's end is as exact as any, but the first chord of a curve that goes on from it leans
-        limit = 1.0 if node.exact and (prev.exact or prev.leaves and node.leaves) else 12.0
-        sharp.append(tin.normalized().dot(tout.normalized()) < math.cos(math.radians(limit)))
+    sharp = [_corner(nodes[i - 1], node, nodes[(i + 1) % len(nodes)]) for i, node in enumerate(nodes)]
     pts2 = [(n.x, n.y) for n in nodes]
     lines = [n.line_out for n in nodes]
     src = [n.src for n in nodes]
@@ -1043,7 +1080,7 @@ def stroke(path, t):
     for i in range(m):
         d_in = (pts[i] - pts[i - 1]).normalized() if i else None
         d_out = (pts[i + 1] - pts[i]).normalized() if i < m - 1 else None
-        if d_in is None:          # an end is square to the path: to an arc's own tangent there
+        if d_in is None:          # an end is square to the path: to a curve's own tangent there
             d_in = d_out = nodes[0].tout.normalized() if nodes[0].tout is not None else d_out
         elif d_out is None:
             d_in = d_out = nodes[-1].tin.normalized() if nodes[-1].tin is not None else d_in
@@ -1053,16 +1090,7 @@ def stroke(path, t):
         reach = t / 2 / max(bis.dot(n0), 0.1)           # mitred, as offset's corners
         left.append(tuple(pts[i] + bis * reach))
         right.append(tuple(pts[i] - bis * reach))
-        node, prev = nodes[i], nodes[i - 1]
-        if i in (0, m - 1):
-            sharp.append(True)
-        elif node.inner:
-            sharp.append(False)
-        else:
-            tin = node.tin if node.tin is not None else pts[i] - pts[i - 1]
-            tout = node.tout if node.tout is not None else pts[i + 1] - pts[i]
-            limit = 1.0 if node.exact and (prev.exact or prev.leaves and node.leaves) else 12.0
-            sharp.append(tin.normalized().dot(tout.normalized()) < math.cos(math.radians(limit)))
+        sharp.append(i in (0, m - 1) or _corner(nodes[i - 1], nodes[i], nodes[i + 1]))
     loop = Loop(*_clean(left + right[::-1], sharp + sharp[::-1]))
     if loop.area() < 0:
         loop = loop.reversed()
