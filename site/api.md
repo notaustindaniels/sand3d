@@ -124,6 +124,9 @@ unwrap(ob, *, seam="+Y", margin=0.004, hidden=1, by="shape")  # UVs by shape: pl
 lay(ob, over, reach=None, *, step=None)  # Seat on a surface along own Z, retaining height above own Z=0
 ```
 
+A fillet, a chamfer or a soften that comes out next to nothing, because a neighbouring edge leaves
+it no room, warns with `sand3d.edit.ClampedBevel` and says where; strict mode raises.
+
 ## Frames, placement and distributions
 
 `Frame.point(x,y,z)` returns a Vector (no `.origin`, no `.turn`); `Frame.move(x,y,z)` returns a Frame.

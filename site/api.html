@@ -121,6 +121,8 @@ taper(ob, s, axis=<span class="s">&quot;</span><span class="s">+Y</span><span cl
 smooth(ob, angle=<span class="n">55</span>)  <span class="c"># Shade each descendant mesh by angle; 0 flat, 180 all smooth</span>
 unwrap(ob, *, seam=<span class="s">&quot;</span><span class="s">+Y</span><span class="s">&quot;</span>, margin=<span class="n">0.004</span>, hidden=<span class="n">1</span>, by=<span class="s">&quot;</span><span class="s">shape</span><span class="s">&quot;</span>)  <span class="c"># UVs by shape: planes, walls and cones unrolled, fillets on their wall; one upright atlas at one scale; walls open on the seam side; hidden scales what nothing outside sees; by=&quot;build&quot;: a wire, sweep, loft, revolve or cylinder as one strip along its path and flat caps, however bumpy; call last</span>
 lay(ob, over, reach=<span class="k">None</span>, *, step=<span class="k">None</span>)  <span class="c"># Seat on a surface along own Z, retaining height above own Z=0</span></pre><p class="counts">23 lines · 730 tokens (o200k_base)</p></div>
+<p>A fillet, a chamfer or a soften that comes out next to nothing, because a neighbouring edge leaves
+it no room, warns with <code>sand3d.edit.ClampedBevel</code> and says where; strict mode raises.</p>
 <h2 id="frames-placement-and-distributions">Frames, placement and distributions</h2>
 <p><code>Frame.point(x,y,z)</code> returns a Vector (no <code>.origin</code>, no <code>.turn</code>); <code>Frame.move(x,y,z)</code> returns a Frame.</p>
 <div class="fiche"><pre class="code">Frame(origin=(<span class="n">0</span>, <span class="n">0</span>, <span class="n">0</span>), normal=(<span class="n">0</span>, <span class="n">0</span>, <span class="n">1</span>), up=<span class="k">None</span>)  <span class="c"># A place to build on</span>
@@ -669,6 +671,9 @@ smooth(ob, angle=55)  # Shade each descendant mesh by angle; 0 flat, 180 all smo
 unwrap(ob, *, seam=&quot;+Y&quot;, margin=0.004, hidden=1, by=&quot;shape&quot;)  # UVs by shape: planes, walls and cones unrolled, fillets on their wall; one upright atlas at one scale; walls open on the seam side; hidden scales what nothing outside sees; by=&quot;build&quot;: a wire, sweep, loft, revolve or cylinder as one strip along its path and flat caps, however bumpy; call last
 lay(ob, over, reach=None, *, step=None)  # Seat on a surface along own Z, retaining height above own Z=0
 ```
+
+A fillet, a chamfer or a soften that comes out next to nothing, because a neighbouring edge leaves
+it no room, warns with `sand3d.edit.ClampedBevel` and says where; strict mode raises.
 
 ## Frames, placement and distributions
 

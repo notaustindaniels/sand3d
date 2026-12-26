@@ -362,6 +362,11 @@ class ClampedRadius(UserWarning):
     `poly(fillet=)`, `wire(fillet=)`: it is clamped to the largest that fits."""
 
 
+class ClampedBevel(UserWarning):
+    """The warning a fillet, a chamfer or a soften gives outside strict mode when it comes out next to
+    nothing, less than a tenth of the width asked for: the edges stay sharp."""
+
+
 _STRICT = contextvars.ContextVar("sand3d_strict", default=None)   # None: SAND3D_STRICT decides
 
 
@@ -386,7 +391,8 @@ def strict(on=True):
     NothingCut (on) or warns with MissedCut and leaves the part as it was (off); a corner
     radius too large for its side (`rect(r=)`, `poly(fillet=)`, `wire(fillet=)`) raises
     ValueError (on) or warns with ClampedRadius and is clamped to the largest that fits (off).
-    A missed projection or a carrier without a surface in lay raises (on) or gives
+    A fillet, a chamfer or a soften that comes out next to nothing raises ValueError (on) or warns
+    with ClampedBevel (off). A missed projection or a carrier without a surface in lay raises (on) or gives
     LayWarning (off). Exceeding reach always raises ValueError.
 
     Outside any block, SAND3D_STRICT in the environment decides: 1, true, yes or on make
@@ -1018,12 +1024,55 @@ def _bevel(ob, edges, offset, segments, kind, radius=False, verb=None):
     radius on a shallow edge as on a square one (edges are bevelled in groups of
     equal bend).
 
+    Blender's clamp can hold a bevel to nothing for an edge that is in no one's way: where a
+    part stands flush with the side of another, the flat seam between them runs on in
+    line with the rim that is bevelled. A bevel short of its strips (`FULL`), or that leaves
+    the solid open, is made again under a clamp without that fault (`_clear`), and that is
+    kept if it is wider and as clean. One that still leaves the solid more open than it was
+    raises; one that comes out next to nothing (`NOTHING`) warns, or raises in strict mode."""
+    what = (f"{verb or kind}: {offset:g} on the edges {edges if not callable(edges) else 'sharp'!r} of "
+            f"{_core.given_name(ob)!r}")
+    result, least, share, at, flaws = _bevel_once(ob, edges, offset, segments, kind, radius)
+    if flaws[0] or least < FULL:
+        again, _, wider, at, left = _bevel_once(ob, edges, offset, segments, kind, radius, own=True)
+        if left <= flaws and (flaws[0] or wider > 1.01 * share) and _bent(*again, offset) <= _bent(*result, offset):
+            result, again, share, flaws = again, result, wider, left
+        again[0].free()
+    if flaws[0]:
+        result[0].free()
+        raise ValueError(f"{what} would leave the solid open — it does not fit them: give less, or "
+                         f"round the edges in separate calls")
+    if share < NOTHING:
+        message = f"{what} comes out next to nothing, about {share * offset:.2g} wide"
+        if at:
+            message += ": there is no room for more at ({:.4g}, {:.4g}, {:.4g})".format(*_core.world(ob) @ at)
+        elif least < FULL:
+            message += ": wider, it would twist or open a face where it ends — give every edge that meets there"
+        if _is_strict():
+            result[0].free()
+            raise ValueError(message)
+        _warn(message, ClampedBevel)
+    return result
+
+
+#: The share of the area its strips would have, edge by edge, that a bevel as wide as asked reaches:
+#: where strips meet, at the corners, they lose some.
+FULL = 0.9
+#: The share of its width under which next to nothing is left of a bevel: a tenth, a hundredth of its cut.
+NOTHING = 0.1
+
+
+def _bevel_once(ob, edges, offset, segments, kind, radius, own=False):
+    """Bevel the chosen edges, clamped by Blender or, with `own`, by `_clear`: what
+    `_bevel_groups` returns, with the share of their area that all the strips have after that
+    of the worst group, and the flaws: (open edges more than there were, slivers).
+
     A loop whose bend changes along it — the cap of a loft of superellipses — falls in
     many groups, and bevelled a group at a time its pieces overlap: the solid comes back
     open, or closed by slivers the export's single precision folds open. Then every
     chosen edge is also bevelled in one operation, each at its own setback
     (`_bevel_weighted`), and that is kept if it is cleaner — fewer open edges, or as many
-    and fewer slivers. A bevel that still leaves the solid more open than it was raises."""
+    and fewer slivers."""
     bm = bmesh.new()
     bm.from_mesh(ob.data)
     bm.normal_update()
@@ -1037,25 +1086,34 @@ def _bevel(ob, edges, offset, segments, kind, radius=False, verb=None):
             setback = offset
         groups.setdefault(setback, []).append(e)
         picks.append((e.index, setback))
-    before = (_open_edges(bm), _slivers(bm))
-    result = _bevel_groups(ob, bm, _close_setbacks(groups), segments, kind)
-    first = (_open_edges(result[0]), _slivers(result[0]))
-    if first[0] <= before[0] and first[1] <= before[1]:
-        return result
-    bm = bmesh.new()
-    bm.from_mesh(ob.data)
-    again = _bevel_weighted(ob, bm, picks, segments, kind)
-    if (_open_edges(again[0]), _slivers(again[0])) < first:
-        result[0].free()
-        result = again
-    else:
-        again[0].free()
-    if _open_edges(result[0]) > before[0]:
-        result[0].free()
-        raise ValueError(f"{verb or kind}: {offset:g} on the edges {edges if not callable(edges) else 'sharp'!r} of "
-                         f"{_core.given_name(ob)!r} would leave the solid open — it does not fit them: give less, or "
-                         f"round the edges in separate calls")
-    return result
+    before, strips = _flaws(bm), _strips({e: s for s, group in groups.items() for e in group}, segments)
+    made = _bevel_groups(ob, bm, _close_setbacks(groups), segments, kind, own)
+    flaws = _flaws(made[0][0])
+    if flaws[0] > before[0] or flaws[1] > before[1]:
+        bm = bmesh.new()
+        bm.from_mesh(ob.data)
+        again = _bevel_weighted(ob, bm, picks, segments, kind, own)
+        left = _flaws(again[0][0])
+        if left < flaws:
+            made, again, flaws = again, made, left
+        again[0][0].free()
+    result, least, at = made
+    share = sum(f.calc_area() for f in result[1]) / strips if strips > 0 else 1.0
+    return result, least, share, at, (max(flaws[0] - before[0], 0), flaws[1])
+
+
+def _flaws(bm):
+    """What a bevel is judged by: (open edges, slivers)."""
+    return _open_edges(bm), _slivers(bm)
+
+
+def _bent(bm, made, offset):
+    """How many faces of `bm` that a bevel did not make (they are not in `made`) have a corner off their
+    plane by a tenth of its width: where only some of the edges at a corner are bevelled and another
+    is in line but for its rounding, Blender takes a direction from the rounding, and twists them."""
+    made = set(made)
+    return sum(1 for f in bm.faces if f not in made
+               and any(abs((v.co - f.verts[0].co).dot(f.normal)) > 0.1 * offset for v in f.verts))
 
 
 def _open_edges(bm):
@@ -1073,37 +1131,213 @@ def _slivers(bm):
     return sum(1 for e in bm.edges if e.calc_length() < _core.mm(SLIVER))
 
 
-def _bevel_groups(ob, bm, groups, segments, kind):
+#: Where the next edge runs on within this angle of its line, Blender ends a strip square: it slides
+#: down nothing there.
+IN_LINE = math.radians(2)
+
+
+def _tight(setbacks):
+    """Where the edges of {edge: setback} have no room for their whole setback: [(the share
+    there is room for, the loop of the edge that is too short)].
+
+    The rule is that of Blender's own clamp (`geometry_collide_offset` in bmesh_bevel.cc,
+    the same in 4.5 and 5.2) but for its slip: an edge that ends in line with the next
+    loses nothing to it, and there Blender divides by the sine of 180° — -8.7e-8 in single
+    precision — and holds every edge of the bevel to 1e-7 of its length."""
+    tight = []
+    for loop in dict.fromkeys(l for e in setbacks for v in e.verts for near in v.link_edges for l in near.link_loops):
+        length, own, taken = loop.edge.calc_length(), setbacks.get(loop.edge, 0.0), 0.0
+        for step in ("link_loop_prev", "link_loop_next"):
+            near = getattr(loop, step)
+            theirs, turn = setbacks.get(near.edge, 0.0), _way(loop).angle(_way(near), 0.0)
+            if turn > IN_LINE:              # the strips of both edges meet, and take of this one's length
+                taken += (theirs - own * math.cos(turn)) / max(math.sin(turn), 1e-9)
+            elif own > 0 and theirs == 0:   # this one's strip ends square, inside the face
+                deep, back = _deep(loop, step)
+                both = own + setbacks.get(back, 0.0)
+                if deep < both:
+                    tight.append((deep / both, loop))
+        if taken > length:
+            tight.append((length / taken, loop))
+    return tight
+
+
+def _way(loop):
+    """The edge of a loop as a vector, the way the outline of its face runs."""
+    return loop.link_loop_next.vert.co - loop.vert.co
+
+
+def _deep(loop, step):
+    """How deep the face of `loop` is past the end of its edge that `step` leads to: how far off
+    the line of that edge its outline comes back, and the edge it comes back along."""
+    line = _way(loop).normalized()
+    into, near = loop.face.normal.cross(line), getattr(loop, step)
+    while near is not loop:
+        far = near.vert if step == "link_loop_prev" else near.link_loop_next.vert
+        deep = (far.co - loop.vert.co).dot(into)
+        if deep > 0 and _way(near).normalized().dot(line) < -math.sin(IN_LINE):
+            return deep, near.edge
+        near = getattr(near, step)
+    return math.inf, None
+
+
+def _clear(bm, setbacks):
+    """Merge away the strips that hold a bevel of {edge: setback} back, and the points a
+    boolean left on a straight edge, and say what room is left: (the share, 1 at most,
+    where it is held).
+
+    A part sunk a little into another, their sides flush, leaves the overlap between the two
+    sides: a strip as deep as the part is sunk, whose seam ends at the rim and holds the
+    bevel to that depth. It goes to the face the bevel cuts, if a face beside it keeps each
+    of its names."""
+    tags = [lay for lay in bm.faces.layers.bool.values() if lay.name.startswith(_core.FACE_TAG)]
+    cut = set()
+
+    def across(loop):
+        return next((f for f in loop.edge.link_faces if f is not loop.face and f.normal.dot(loop.face.normal) > FLAT),
+                    None)
+
+    def straighten(v, piece):
+        """Make `piece` one with the edge that runs on in line past `v`, where no third edge meets them."""
+        on = [e for e in v.link_edges if e is not piece]
+        if len(on) != 1 or (piece.other_vert(v).co - v.co).angle(v.co - on[0].other_vert(v).co, 0.0) > IN_LINE:
+            return False
+        setbacks.pop(piece, None)
+        bmesh.utils.vert_collapse_edge(v, piece)
+        return True
+
+    def level(rim, seam):
+        """Let `seam`, which leaves the line of the bevelled `rim` at its end, run on in it: what the face
+        across has below that line goes to the face of both."""
+        face, strip = seam.face, across(seam)
+        if strip is None:
+            return False
+        into = face.normal.cross(_way(rim).normalized()) / setbacks[rim.edge]
+        deep = {v: (v.co - rim.vert.co).dot(into) for v in strip.verts}
+        if min(deep.values()) < -1e-3:
+            # sides flush but for their rounding, at an odd angle: the strip is no face of its own but the
+            # foot of the other side, to be cut off along the line of the rim, once for each end of a rim
+            end = next(v for v in seam.edge.verts if v in rim.edge.verts)
+            on = min((v for v, d in deep.items() if v is not end and abs(d) < 1e-3),
+                     key=lambda v: (v.co - end.co).length, default=None)
+            if on is None or (end, rim.edge) in cut or bm.edges.get((end, on)):
+                return False
+            cut.add((end, rim.edge))
+            bmesh.utils.face_split(strip, end, on)
+            strip = across(seam)
+            if strip is None or min(deep[v] for v in strip.verts) < -1e-3:
+                return False
+        # a crumb that the boolean left between the two goes with the strip: it would be a hole in the face of both
+        gone = [strip, *dict.fromkeys(f for e in strip.edges for f in e.link_faces if f not in (face, strip)
+                                      and all(near in (face, strip, f) for s in f.edges for near in s.link_faces))]
+        sides = dict.fromkeys(e for f in gone for e in f.edges)
+        corners = dict.fromkeys(v for f in gone for v in f.verts)
+        beside = [f for e in sides for f in e.link_faces if f not in gone and f.normal.dot(strip.normal) > FLAT]
+        if (any(f[lay] and not any(near[lay] for near in beside) for f in gone for lay in tags)
+                or any(e in setbacks and face in e.link_faces[:] for e in sides)
+                or bmesh.utils.face_join((face, *gone)) is None):
+            return False
+        for v in corners:       # at a corner of the part, both its strips gone, its edge runs on up to the rim
+            pieces = [e for e in v.link_edges if e in sides] if v.is_valid else []
+            if len(pieces) == 1:
+                straighten(v, pieces[0])
+        return True
+
+    def ends(rim, seam):
+        """Whether `rim` is bevelled and ends at `seam`, which is not and leaves its line."""
+        return rim.edge in setbacks and seam.edge not in setbacks and _way(rim).angle(_way(seam), 0.0) > IN_LINE
+
+    def short(rim, seam):
+        """Whether `seam` bends again before it is as long as the strip of `rim` is wide."""
+        step = "link_loop_next" if seam == rim.link_loop_next else "link_loop_prev"
+        length, near = seam.edge.calc_length(), getattr(seam, step)
+        while length < setbacks[rim.edge] and _way(seam).angle(_way(near), 0.0) <= IN_LINE:
+            length, near = length + near.edge.calc_length(), getattr(near, step)
+        return length < setbacks[rim.edge]
+
+    def lengthen(edge, vert):
+        """Give `edge`, on the face whose outline runs along it from `vert`, the length it would have in one piece."""
+        if any(straighten(v, edge) for v in edge.verts[:] if not any(e in setbacks for e in v.link_edges)):
+            return True
+        seam = next((loop for loop in edge.link_loops if loop.vert == vert), None)
+        return seam is not None and any(level(rim, seam) for rim in (seam.link_loop_prev, seam.link_loop_next)
+                                        if ends(rim, seam) and short(rim, seam))
+
+    def around(face):
+        """Do so at any seam in the plane of `face`, however long: where the rounding of an odd angle leaves a hair
+        of one side beside the other, only the strip's far end has a line to be cut off along."""
+        pairs = [(rim, seam) for v in face.verts for near in v.link_loops if near.face.normal.dot(face.normal) > FLAT
+                 for rim, seam in ((near, near.link_loop_prev), (near.link_loop_prev, near)) if ends(rim, seam)]
+        return any(level(rim, seam) for rim, seam in pairs if rim.is_valid and seam.is_valid)
+
+    while True:
+        tight = _tight(setbacks)
+        held = [(loop.edge, loop.vert) for _, loop in tight]    # a merge makes the face, and its loops, anew
+        done = [lengthen(edge, vert) for edge, vert in held if edge.is_valid and vert.is_valid]
+        if not any(done):
+            done = [around(face) for face in dict.fromkeys(loop.face for _, loop in tight) if face.is_valid]
+        if not any(done):
+            share, loop = min(tight, key=lambda t: t[0], default=(1.0, None))
+            return share, (loop.vert.co + loop.link_loop_next.vert.co) / 2 if loop else None
+        bm.normal_update()
+
+
+def _strips(setbacks, segments):
+    """The area of the strips that bevelling {edge: setback} makes, each as long as its edge."""
+    area = 0.0
+    for e, setback in setbacks.items():
+        if len(e.link_faces) == 2:      # an arc set back that far on both sides, of that many chords
+            bend = max(e.link_faces[0].normal.angle(e.link_faces[1].normal, 0.0), 1e-3)
+            chord = 2 * setback / math.tan(bend / 2) * math.sin(bend / 2 / segments)
+            area += e.calc_length() * segments * chord
+    return area
+
+
+def _bevel_groups(ob, bm, groups, segments, kind, own=False):
     """Bevel each group of edges of `bm` at its setback, the largest first, and weld and
-    name what that made: (bm, the new faces)."""
-    faces = []
+    name what that made: ((bm, the new faces), the share of their area that the strips of
+    the worst group have, where `_clear` holds it with `own`)."""
+    faces, least, room, at = [], 1.0, 1.0, None
     size = _core.in_mm(1.0)   # Blender's bevel has tolerances of its own, in its units: run it in millimetres
     if size != 1.0:
         bmesh.ops.scale(bm, vec=(size, size, size), verts=bm.verts)
     for setback in sorted(groups, reverse=True):
-        geom = [e for e in groups[setback] if e.is_valid]
-        if not geom or setback <= 0:
+        setbacks = {e: setback * size for e in groups[setback] if e.is_valid}
+        if not setbacks or setback <= 0:
             continue
-        out = bmesh.ops.bevel(bm, geom=geom, offset=setback * size, offset_type="OFFSET", segments=segments,
-                              profile=0.5, affect="EDGES", clamp_overlap=True, loop_slide=True)
+        left, held = _clear(bm, setbacks) if own else (1.0, None)
+        if left < room:
+            room, at = left, held / size
+        strips = _strips(setbacks, segments)
+        out = bmesh.ops.bevel(bm, geom=list(setbacks), offset=setback * size * left, offset_type="OFFSET",
+                              segments=segments, profile=0.5, affect="EDGES", clamp_overlap=not own, loop_slide=True)
         faces += out["faces"]
+        if strips > 0:
+            least = min(least, sum(f.calc_area() for f in out["faces"]) / strips)
     if size != 1.0:
         bmesh.ops.scale(bm, vec=(1 / size,) * 3, verts=bm.verts)
-    return _settle_bevel(ob, bm, faces, kind)
+    return _settle_bevel(ob, bm, faces, kind, SLIVER if own else WELD), least, at
 
 
-def _bevel_weighted(ob, bm, picks, segments, kind):
+def _bevel_weighted(ob, bm, picks, segments, kind, own=False):
     """Bevel every picked edge [(index, setback)] of `bm` in one operation, each at
-    its own setback, and weld and name what that made: (bm, the new faces). Frees `bm`.
+    its own setback, and weld and name what that made: as `_bevel_groups`. Frees `bm`.
 
     `bmesh.ops.bevel` takes one offset; Blender's bevel modifier scales its width by an edge
     weight, so every setback is the largest times its share. Its new faces are told apart by
     the material index it gives them; a solid under construction has none of its own
     (`materials.resolve` sets them at export)."""
     if not picks or max(s for _, s in picks) <= 0:
-        return _settle_bevel(ob, bm, [], kind)
+        return _settle_bevel(ob, bm, [], kind), 1.0, None
     size = _core.in_mm(1.0)
-    top = max(s for _, s in picks)
+    top, room, at = max(s for _, s in picks), 1.0, None
+    bm.edges.ensure_lookup_table()
+    setbacks = {bm.edges[i]: s for i, s in picks if s > 0}
+    if own:
+        room, at = _clear(bm, setbacks)
+        bm.edges.index_update()
+        picks = [(e.index, s) for e, s in setbacks.items()]
+    strips = _strips(setbacks, segments)
     me = bpy.data.meshes.new("_s3d_bevel")
     bm.to_mesh(me)
     bm.free()
@@ -1119,8 +1353,8 @@ def _bevel_weighted(ob, bm, picks, segments, kind):
     temp = bpy.data.objects.new("_s3d_bevel", me)
     mod = temp.modifiers.new("bevel", "BEVEL")
     mod.limit_method, mod.edge_weight, mod.affect = "WEIGHT", "s3d~weight", "EDGES"
-    mod.width, mod.offset_type, mod.segments, mod.profile = top * size, "OFFSET", segments, 0.5
-    mod.use_clamp_overlap, mod.loop_slide, mod.material = True, True, 1
+    mod.width, mod.offset_type, mod.segments, mod.profile = top * size * room, "OFFSET", segments, 0.5
+    mod.use_clamp_overlap, mod.loop_slide, mod.material = not own, True, 1
     try:
         result = _core.evaluated_mesh(temp, preserve_all_data_layers=True)
     finally:
@@ -1137,11 +1371,15 @@ def _bevel_weighted(ob, bm, picks, segments, kind):
     faces = [f for f in out.faces if f.material_index == 1]
     for f in out.faces:
         f.material_index = 0
-    return _settle_bevel(ob, out, faces, kind)
+    least = sum(f.calc_area() for f in faces) / strips if strips > 0 else 1.0
+    return _settle_bevel(ob, out, faces, kind, SLIVER if own else WELD), least, at
 
 
-def _settle_bevel(ob, bm, faces, kind):
-    """Weld what a bevel made on `bm` — `faces`, the new ones — and name it: (bm, the new faces)."""
+def _settle_bevel(ob, bm, faces, kind, near=WELD):
+    """Weld what a bevel made on `bm` — `faces`, the new ones — and name it: (bm, the new faces).
+
+    Points nearer than `near` (mm) are one: of an edge shorter than the strip that ends at it
+    is wide, Blender leaves 5e-5 standing."""
     bm.faces.index_update()
     made = {f.index for f in faces if f.is_valid}
     mark = bm.faces.layers.int.new("s3d~bevel")   # a new layer drops every Python reference: by index
@@ -1149,8 +1387,8 @@ def _settle_bevel(ob, bm, faces, kind):
     for i in made:
         bm.faces[i][mark] = 1
     _sort_mesh(bm)   # the welds below collapse in the order they are given, which bevel leaves to the run
-    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=_core.mm(WELD))   # a bevel clamped to nothing leaves
-    bmesh.ops.dissolve_degenerate(bm, dist=_core.mm(WELD), edges=bm.edges)  # zero-width strips: weld them away
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=_core.mm(near))   # a bevel clamped to nothing leaves
+    bmesh.ops.dissolve_degenerate(bm, dist=_core.mm(near), edges=bm.edges)  # zero-width strips: weld them away
     bm.faces.index_update()
     made = [f.index for f in bm.faces if f[mark]]
     bm.faces.layers.int.remove(mark)              # and so does removing it: by index again
@@ -1221,7 +1459,8 @@ def fillet(ob, r, edges="all"):
 
     Round the edges named `edges` ("top", "top side", ["hole", "cut"]; "all": every
     named edge) to radius `r`. Where it does not fit, the radius is clamped; a radius
-    that would leave the solid open raises."""
+    that would leave the solid open raises. A fillet that comes out next to nothing warns
+    with `sand3d.edit.ClampedBevel`, or raises in strict mode."""
     _solids("fillet", ob)
     bm, _ = _bevel(ob, edges, r, max(2, _core.segments(r, 90)), "fillet", radius=True, verb="fillet")
     _sort_mesh(bm)
@@ -1234,7 +1473,8 @@ def chamfer(ob, d, edges="all", d2=None, angle=None):
 
     Cut the edges named `edges` by `d` on both faces; or `d` on the face the edge is
     named after (`top` for a top edge) and `d2` on the other — or the other at `angle`
-    degrees from it."""
+    degrees from it. Where it does not fit, it is clamped; a chamfer that comes out next to
+    nothing warns with `sand3d.edit.ClampedBevel`, or raises in strict mode."""
     _solids("chamfer", ob)
     if angle is not None:
         if not 1 <= angle < 90:
@@ -1293,7 +1533,8 @@ def soften(ob, r, angle=30):
     """Round all sharp edges.
 
     Round every edge whose faces meet at more than `angle` degrees to radius `r` — a
-    whole object eased, the way a moulded or worn part is."""
+    whole object eased, the way a moulded or worn part is. One that comes out next to
+    nothing warns with `sand3d.edit.ClampedBevel`, or raises in strict mode."""
     _solids("soften", ob)
     limit = math.radians(angle)
 

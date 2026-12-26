@@ -85,7 +85,7 @@ param edges: A name, space-separated names or a list, such as "top side" or ["ho
 param d, d2: Chamfer distance on both faces, or d on the face the edge is named after and d2 on the other.
 param angle: For chamfer, an alternative to d2: d2 = d * tan(angle), with 1 ≤ angle < 90 degrees. For soften, the threshold in degrees, default 30.
 toy: edits_edges | Top fillet, unequal top chamfer, and all sharp edges softened.
-limits: Rounding clamps where the radius does not fit and raises if it would leave the solid open. Chamfer's angle overrides d2 when both are supplied. Soften changes geometry; smooth changes shading only.
+limits: Rounding clamps where the radius does not fit and raises if it would leave the solid open. A fillet, chamfer or soften that comes out next to nothing warns with `sand3d.edit.ClampedBevel` and says where; strict mode raises. Chamfer's angle overrides d2 when both are supplied. Soften changes geometry; smooth changes shading only.
 :::
 
 ::: fiche shell
