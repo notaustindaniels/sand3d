@@ -1238,8 +1238,9 @@ def chamfer(ob, d, edges="all", d2=None, angle=None):
 
     Cut the edges named `edges` by `d` on both faces; or `d` on the face the edge is
     named after (`top` for a top edge) and `d2` on the other — or the other at `angle`
-    degrees from it. A width that does not fit is cut narrower, on its own face only: the
-    angle changes with it."""
+    degrees from it. A width that does not fit is cut narrower: both widths of an equal
+    chamfer; of an unequal one only that width, so its angle changes. A cut that would leave
+    the solid open raises."""
     _solids("chamfer", ob)
     if angle is not None:
         if not 1 <= angle < 90:
@@ -1480,7 +1481,7 @@ class _Rails:
         self.asks = {}      # a point: for each rail at it, (the point, the other end, the way off, how far off it is)
         self.spans = []     # what can be used up: (a point, the next, the way between them, whether that is a rail)
         self.edges = []     # what the rails replaced: (a point of the rail, one of the edge, the way off, the way along
-                            # it, from where to where on that)
+                            # it, from where to where on that, how far the cut may lean over it)
         for f, rail, a, way in cuts:
             loop = next(loop for loop in rail.link_loops if loop.face is not f)
             n = loop.face.normal
@@ -1488,7 +1489,7 @@ class _Rails:
             t = (ends[1].co - ends[0].co).normalized()
             for v, end in (ends, ends[::-1]):
                 u, off = way, (v.co - a).dot(way)
-                if off < near:      # left on the edge, as at the foot of a step: there it stays
+                if off < sliver:    # left on the edge, as at the foot of a step: there it stays
                     continue
                 if abs(off - base) < near:
                     partner = min((o for o in f.verts if o not in ends), key=lambda o: (o.co - v.co).length)
@@ -1499,8 +1500,8 @@ class _Rails:
                 self.asks.setdefault(v, []).append((v, end, u, off))
             along = way.cross(n)        # as the edge ran: the equal cut may have left the rail askew
             on = [(v.co - a).dot(along) for v in f.verts]
-            if (ends[0].co - a).dot(way) > -near:   # or the equal cut leans there already
-                self.edges.append((ends[0], a, way, along, min(on), max(on)))
+            leans = max((a - ends[0].co).dot(way), 0.0)     # as the equal cut does already: so much it may
+            self.edges.append((ends[0], a, way, along, min(on), max(on), max(leans + near, goal / 100)))
             self.spans.append((*ends, along if loop.vert is ends[0] else -along, True))
         widths = [min(off, goal) for asks in self.asks.values() for _, _, _, off in asks] or [goal]
         self.base = min(widths)
@@ -1510,6 +1511,10 @@ class _Rails:
         self.curve = {v for v, bend in bends.items() if CORNER <= bend and all(ask[3] == base for ask in self.asks[v])
                       and any(CORNER <= bends.get(end, -1) < FLAT for _, end, _, _ in self.asks[v])}
         creases = {v: self.crease(v, new, soft) for v in self.asks}
+        others = soft.difference(f for f, *_ in cuts)   # no point goes past the far end of another cut's rail either
+        self.spans.extend((v, e.other_vert(v), (e.other_vert(v).co - v.co).normalized(), False)
+                          for v in self.asks for e in v.link_edges
+                          if not others.isdisjoint(e.link_faces) and not new.issuperset(e.link_faces))
         self.ends = {}      # a point: the spans that end at it
         for k, (a, b, _, _) in enumerate(self.spans):
             self.ends.setdefault(a, []).append(k)
@@ -1528,7 +1533,9 @@ class _Rails:
             if len(e.link_faces) == 2 and not soft.intersection(e.link_faces) \
                     and e.calc_face_angle(0) >= math.radians(1):
                 along = (e.other_vert(v).co - v.co).normalized()
-                pull = min(abs(way.dot(along)) for way in ways)
+                pulls = [way.dot(along) for way in ways]
+                # to its other end, not back out of the part: only the rail of another cut goes on either way
+                pull = min(pulls) if new.isdisjoint(e.link_faces) else min(map(abs, pulls))
                 if pull > best:
                     best, found = pull, (e, e.other_vert(v), along)
         rest = [g for g in v.link_faces if g not in new and (found is None or g not in found[0].link_faces)]
@@ -1626,11 +1633,12 @@ class _Rails:
         return places, _merged(places, self.sliver)
 
     def leans(self, places):
-        """Whether the cut would lean over what is not the part by more than a hundredth of its width: where a hole
-        breaks through an edge, the first facets of its rim are used up, and may end in a point behind them."""
-        for v, a, way, along, start, stop in self.edges:
+        """Whether the cut would lean over what is not the part by more than a hundredth of its width, and more than the
+        equal cut does: where a hole breaks through an edge, the first facets of its rim are used up, and may end in a
+        point behind them."""
+        for v, a, way, along, start, stop, most in self.edges:
             behind, at = way.dot(a - places[v]), along.dot(places[v] - a)
-            if behind > 0 and behind * min(1, (stop - start) / max(at - start, stop - at)) > self.goal / 100:
+            if behind > 0 and behind * min(1, (stop - start) / max(at - start, stop - at)) > most:
                 return True
         return False
 
@@ -1697,8 +1705,8 @@ def _stretch(ob, part, bm, strip, edges, base, d, d2):
     """Move the rails of an equal chamfer cut `base` deep to where they were asked: `d` off the edge they replaced on
     the face it is named after, `d2` on the other — each within its own face, square to that edge (`_Rails`). Widths
     that do not fit are cut to the widest that do, alike for all rails on one flat, but none narrower than the equal
-    cut left it, unless that crosses itself. Only a cut on a facet of a round too narrow for it stays as it was, where
-    that lets the rest go all the way."""
+    cut left it, unless that crosses itself. Only a cut that cannot go so far beside a round (`others`) stays as it was,
+    where that lets the rest go all the way."""
     number, names = bm.faces.layers.int[FACE_NUMBER], bm.faces.layers.bool.values()
     near = _near(bm)
     sliver = max(_core.mm(SLIVER), near)
@@ -1737,14 +1745,20 @@ def _stretch(ob, part, bm, strip, edges, base, d, d2):
         return {g: None for _, rail, *_ in cuts for v in rail.verts for g in v.link_faces if g not in new}
 
     def others(cuts, goal):
-        """Those of `cuts` that need not wait for one on a facet of a round, the first beside a corner, that is narrower
-        than `goal` — []: there is none. Two that meet on an edge between two flats go alike; at a corner of one flat
-        each goes its own width."""
+        """Those of `cuts` that need not wait for one that cannot go to `goal` — []: there is none. That is one on a
+        facet of a round, the first beside a corner, that is narrower than `goal`, and one that leans in the equal cut
+        already, as at the axis of a part turned past half a turn. Two that meet on an edge between two flats go alike;
+        at a corner of one flat each goes its own width."""
         flat = [next(on[g] for g in rail.link_faces if g is not f) for f, rail, *_ in cuts]
         bends = {i: [e.verts[:] for g in flats[i][0] for e in g.edges for h in e.link_faces
                      if h not in new and CORNER < g.normal.dot(h.normal) < FLAT] for i in dict.fromkeys(flat)}
-        short = {i: None for i, (_, _, a, way) in enumerate(cuts) if any(
-            all(base + near < (v.co - a).dot(way) < goal - near for v in two) for two in bends[flat[i]])}
+
+        def narrow(i, rail, a, way):
+            """Whether the round goes on across that flat from the cut, and all of the flat is nearer than `goal`."""
+            return any(rail.verts[0] not in two and rail.verts[1] not in two for two in bends[i]) \
+                and all(-near < (v.co - a).dot(way) < goal - near for g in flats[i][0] for v in g.verts)
+        short = {i: None for i, (_, rail, a, way) in enumerate(cuts)
+                 if any((v.co - a).dot(way) < -near for v in rail.verts) or narrow(flat[i], rail, a, way)}
         if not short:
             return []
         at, queue = {}, list(short)
@@ -1873,7 +1887,7 @@ def soften(ob, r, angle=30):
     Round every edge whose faces meet at `angle` degrees or more to radius `r` — a
     whole object eased, the way a moulded or worn part is."""
     _solids("soften", ob)
-    limit = math.radians(angle - 0.01)   # `chamfer(angle=30)` leaves edges of just that: all of them, or none
+    limit = math.radians(angle - 0.01)   # rounding errors must not decide which edges of just `angle` are rounded
 
     def sharp(bm):
         bm.normal_update()

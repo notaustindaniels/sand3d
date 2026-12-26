@@ -150,12 +150,13 @@ def crossings(ob):
 
 
 def turns_in(ob, edges):
-    """Whether one of the edges named `edges` turns inwards, as the foot of a wall does."""
+    """Those of the edges named `edges` that turn inwards, as the foot of a wall does: the ends of each."""
     bm = bmesh.new()
     bm.from_mesh(ob.data)
     bm.normal_update()
     named = [lay for name, lay in tags(bm.edges.layers.bool, "edge").items() if edges == "all" or name in edges.split()]
-    found = any(e.calc_face_angle_signed() < -0.01 for e in bm.edges if any(e[lay] for lay in named))
+    found = [[v.co.copy() for v in e.verts] for e in bm.edges
+             if any(e[lay] for lay in named) and e.calc_face_angle_signed() < -0.01]
     bm.free()
     return found
 
@@ -178,14 +179,15 @@ class ChamferWidths(unittest.TestCase):
         sides = [(a, two) for a, two in sides if of is None or of(a, two[0][0], two[1][0])]
         self.assertTrue(sides, "no edge to measure")
         s3d.chamfer(ob, d, edges, **other)
-        self.assertSound(ob, was, fills)
+        d2 = other.get("d2", d * math.tan(math.radians(other.get("angle", 45))))
+        self.assertSound(ob, was, fills, 2 * math.hypot(d, d2))     # twice: at a sharp corner it reaches further
         self.assertNamed(ob)
         return widths(ob, sides)
 
-    def assertSound(self, ob, was, fills=False):
-        """Closed, with no faces that cut through each other and no slivers; no point off the `surface` the part
-        `was`, and what is left of its old faces neither bent nor turned over, and under their names; and the cut out
-        of what was the part, unless an edge that turns in is chamfered, which `fills` it."""
+    def assertSound(self, ob, was, fills=(), reach=0.0):
+        """Closed, with no faces that cut through each other or cross themselves, and no slivers; no point off the
+        `surface` the part `was`, and what is left of its old faces neither bent nor turned over, and under their
+        names; and the cut out of what was the part, but within `reach` of the edges that turn in, which it `fills`."""
         self.assertTrue(closed_volume(ob)[0], "not closed")
         self.assertEqual(crossings(ob), 0, "faces that cut through each other")
         points = [v.co for v in ob.data.vertices]
@@ -193,9 +195,18 @@ class ChamferWidths(unittest.TestCase):
         self.assertEqual([p[:] for p in points if not any(on(p, face) for face in was)], [], "points off the part")
         bm = bmesh.new()
         bm.from_mesh(ob.data)
+        bm.normal_update()
+        crossed = [f.calc_center_median()[:] for f in bm.faces if len(f.verts) == 4 and sum(
+            f.normal.dot((b.co - a.co).cross(c.co - b.co)) < -1e-4
+            for a, b, c in ((loop.link_loop_prev.vert, loop.vert, loop.link_loop_next.vert) for loop in f.loops)) > 1]
         bmesh.ops.triangulate(bm, faces=bm.faces[:])
         bm.normal_update()
         names = tags(bm.faces.layers.bool, "face")
+
+        def filled(p):
+            """Whether the point `p` is as near an edge that turns in as a cut there fills it."""
+            along = ((a, b, min(max(geometry.intersect_point_line(p, a, b)[1], 0), 1)) for a, b in fills)
+            return any((p - a.lerp(b, share)).length < reach for a, b, share in along)
         astray = [f.calc_center_median()[:] for f in bm.faces if not f[names["chamfer"]] and f.calc_area() > 1e-3
                   and not any(n.dot(f.normal) > 0.999 and all(abs((v.co - rim[0]).dot(n)) < 1e-3 for v in f.verts)
                               and here == {name for name, lay in names.items() if f[lay]}
@@ -204,11 +215,11 @@ class ChamferWidths(unittest.TestCase):
         ends = [p for rim, *_ in was for p in rim]
         count = iter(range(len(ends)))
         tree = BVHTree.FromPolygons(ends, [[next(count) for _ in rim] for rim, *_ in was])
-        over = [] if fills else [p[:] for f in bm.faces if f[names["chamfer"]] and f.calc_area() > 1e-3
-                                 for p in (f.calc_center_median(), *((a.co + b.co) / 2 for a, b in
-                                                                     (e.verts for e in f.edges)))
-                                 if not inside(p, tree) and not any(on(p, face) for face in was)]
+        over = [p[:] for f in bm.faces if f[names["chamfer"]] and f.calc_area() > 1e-3
+                for p in (f.calc_center_median(), *((a.co + b.co) / 2 for a, b in (e.verts for e in f.edges)))
+                if not inside(p, tree) and not any(on(p, face) for face in was) and not filled(p)]
         bm.free()
+        self.assertEqual(crossed, [], "a face that crosses itself")
         self.assertEqual(astray, [], "an old face bent, turned over or under another name")
         self.assertEqual(over, [], "material where the part had none")
 
@@ -355,9 +366,51 @@ class ChamferWidths(unittest.TestCase):
         self.assertWidths(self.chamfer(ob, 1, "start top", d2=4, of=lambda a, up, out: a.x > 10 and abs(up.z) < 0.5),
                           1, 1, delta=2e-3)
 
+    def test_a_part_turned_past_half_a_turn(self):
+        """Its start and its end turn in at the axis. A cut there that leans already cannot go wider: it reached 0.3 to
+        0.8 mm out of the part."""
+        for profile, angle, edges, d, d2 in (
+                ([(0, 0), (20, 0), (20, 5), (12, 5), (12, 14), (0, 14)], 270, "start", 0.5, 1),
+                ([(0, 0), (30, 0), (30, 4), (0, 4)], 200, "end", 0.5, 1),
+                ([(0, 0), (10, 0), (18, 12), (0, 12)], 270, "end", 1, 0.5),
+                # the bottom's corner at the axis goes back along the rail of the start
+                ([(0, 0), (16, 0), (16, 8), (8, 11), (0, 11)], 350, "bottom start", 3, 0.5)):
+            with self.subTest(angle=angle, d=d, d2=d2):
+                s3d.empty_scene()
+                self.chamfer(s3d.revolve("part", profile, angle), d, edges, d2=d2)
+
+    def test_the_start_of_a_dome(self):
+        """The equal cut leaves a corner a little past the pole. It slid back along its edge, out of the top."""
+        ob = s3d.revolve("part", s3d.poly([(0, 0), (15, 0), s3d.arc((0, 0), 15, 0, 90)]), 180)
+        s3d.chamfer(ob, 1, "start", d2=0.5)
+        self.assertTrue(closed_volume(ob)[0])
+        self.assertLess(max(v.co.z for v in ob.data.vertices), 15.05)
+
+    def test_the_start_cut_with_the_rim(self):
+        """On the top the start is cut `d2` wide and the rim `d`. Where they meet, the start's cut ran past the end of
+        the rim's first facet, and folded its chamfer over."""
+        for profile, angle, d, d2 in (([(10, 0), (20, 0), (20, 8), (10, 8)], 180, 0.5, 2),
+                                      ([(6, 0), (20, 0), (20, 5), (12, 5), (12, 14), (6, 14)], 170, 1, 2)):
+            with self.subTest(angle=angle):
+                s3d.empty_scene()
+                self.chamfer(s3d.revolve("part", profile, angle), d, "start rim", d2=d2)
+
+    def test_a_round_beside_a_flat_is_no_facet(self):
+        """All four edges are cut as wide as fits beside a rounded hole, and round a pocket beside a rounded edge. One
+        stayed about 0.5 mm wide while the others went all the way."""
+        plate = s3d.fillet(s3d.hole(s3d.box("part", 40, 40, 10), 8, on=(12.5, 0)), 1, "hole")
+        found = self.chamfer(plate, 4, "part.top", d2=1, of=outer)
+        self.assertEqual(len(found), 4)
+        self.assertWidths(found, 2.49, 1, delta=0.01)
+        s3d.empty_scene()
+        plate = s3d.pocket(s3d.fillet(s3d.box("part", 60, 40, 10), 2, "top"), s3d.at(s3d.rect(20, 20), x=14), depth=5)
+        found = self.chamfer(plate, 6, "pocket", d2=1, of=lambda a, up, out: up.z > 0.99 and a.z > 9.99)
+        self.assertEqual(len(found), 4)
+        self.assertWidths(found, 4, 1, delta=0.01)
+
     def test_a_ring_just_too_narrow_for_two_cuts(self):
-        """By a hundredth: both are cut that much narrower. The chamfer of its slanting rim, 27° off the top, is no next
-        facet of a round there."""
+        """By a hundredth: both are cut that much narrower. The chamfer of its slanting rim, 27° off the top, is no
+        next facet of a round there."""
         ob = s3d.revolve("part", [(10, 0), (20, 0), (17, 4), (11, 4)], 180)
         found = [w for w in self.chamfer(ob, 3, "top bottom start end", d2=1) if w is not None]
         self.assertGreaterEqual(len(found), 46)
@@ -653,7 +706,7 @@ class ChamferWidths(unittest.TestCase):
         self.assertWidths(widths(ob, sides), 8, 0.5, delta=0.01)
 
     def test_a_second_cut_on_the_first(self):
-        """An equal cut follows the lines a boolean left across the flat: the first cut leaves them there."""
+        """An equal cut follows the lines a boolean left across the flat, those too that the first cut left there."""
         for name, make in (("boxes joined flush", lambda: joined(s3d.box("part", 40, 20, 10), (10, 10, 10), y=13)),
                            ("four holes", lambda: plate(60, 40, 8, *((5, x, y) for x in (-22, 22)
                                                                      for y in (-12, 12))))):
@@ -835,11 +888,12 @@ class ChamferWidths(unittest.TestCase):
         self.assertEqual(slot, [])
 
     def test_soften_after_a_chamfer_at_its_own_angle(self):
-        """`soften` rounds what bends 30° or more: all the edges `angle=30` left, or none, whatever their last bits."""
-        for size, d in (((40, 30, 20), 3), ((20, 20, 10), 1.5), ((20, 20, 10), 1)):
-            with self.subTest(size=size, d=d):
+        """`soften` rounds what bends `angle` or more: all four edges between the chamfer and the top. Rounding errors
+        chose two of them at 60°."""
+        for size, d, angle in (((40, 30, 20), 3, 30), ((20, 20, 10), 1, 30), ((37, 23, 9), 0.7, 60)):
+            with self.subTest(size=size, angle=angle):
                 s3d.empty_scene()
-                ob = s3d.soften(s3d.chamfer(s3d.box("part", *size), d, "top", angle=30), 0.3)
+                ob = s3d.soften(s3d.chamfer(s3d.box("part", *size), d, "top", angle=angle), 0.3, angle=angle)
                 bm = bmesh.new()
                 bm.from_mesh(ob.data)
                 cut, top = (bm.faces.layers.bool["s3d_face:" + name] for name in ("chamfer", "top"))
